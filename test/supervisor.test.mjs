@@ -2823,11 +2823,11 @@ async function deadSupervisor(t) {
   process.kill(w.claude.runs()[0].pid, "SIGKILL");
   await until(() => /Claude Code stopped/.test(w.pane()), { timeout: 5000 });
   write(join(w.sb.root, "fake-trust"), "");
-  /** Minutes pass: the last start, and the moment it was made, are that much older. */
+  /** Minutes pass: every moment rollcall recorded about its starts is that much older. */
   const pass = (minutes) => {
     for (const name of ["back", "starting", "relaunch"]) {
       const x = homeFile(w, name, "falcon");
-      if (x) write(join(w.sb.home, "_supervisors/falcon", `${name}.json`), JSON.stringify({ ...x, at: x.at - minutes * 60_000 }));
+      if (x) write(join(w.sb.home, "_supervisors/falcon", `${name}.json`), JSON.stringify({ ...x, at: x.at - minutes * 60_000, ...(x.diedAt ? { diedAt: x.diedAt - minutes * 60_000 } : {}) }));
     }
   };
   /** The owner's "No, exit" at the trust prompt, or anything else that ends the start there. */
@@ -2867,8 +2867,8 @@ test("relaunch storm: a supervisor that keeps failing to start is tried after 1,
     await until(() => starts() === i + 1, { timeout: 5000 });
     w.pass(60);
     await looks(i + 1, "it waits on the trust prompt: alive, so nothing starts beside it");
-    w.pass(-60);
     await w.refuse();
+    if (i < 2) await looks(i + 1, "an hour at the prompt used up none of the next wait");
   }
   assert.equal(notified(w).filter((x) => /did not start/.test(x.text)).length, 0);
   w.pass(1);
@@ -2877,12 +2877,22 @@ test("relaunch storm: a supervisor that keeps failing to start is tried after 1,
   await looks(3, "however long");
   const told = feed(w, "falcon").filter((x) => /did not start/.test(x));
   assert.equal(told.length, 1, "the owner hears once");
-  assert.match(told[0], /^Supervisor falcon did not start after 3 tries, so rollcall stopped trying\. .*falcon resume falcon/);
+  assert.match(told[0], /^Supervisor falcon did not start: rollcall's 3 retries failed, so it stopped trying\. .*falcon resume falcon/);
 
   // The owner brings it back: the count starts over.
   assert.equal(w.falcon(["resume", "falcon"]).code, 0);
   await until(() => starts() === 4, { timeout: 5000 });
   assert.equal(homeFile(w, "relaunch", "falcon"), null);
+});
+
+test("a start marker from a clock that has since gone back holds up no start", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await falconSupervisor(t);
+  await w.sup.crash();
+  w.tmux("kill-window", "-t", "=sv-falcon:=falcon");
+  write(join(w.sb.home, "_supervisors/falcon/starting.json"), JSON.stringify({ at: Date.now() + 3600_000 }));
+  const r = w.falcon(["resume", "falcon"]);
+  assert.equal(r.code, 0, r.stderr);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
 });
 
 test("one supervisor per name: falcon resume from several terminals at once starts it once", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {

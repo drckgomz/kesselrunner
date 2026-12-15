@@ -2,7 +2,7 @@
 // the event cursor (partial lines, pruning), status output, new supervisors' names, what a worker's open
 // prompt asks, who wrote a prompt, what a worker's status log says, process identity.
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,7 @@ import { branch, locate, normalizeRemote, repoKey } from "../src/git.mjs";
 import { globToRegExp, matchScope } from "../src/glob.mjs";
 import { pidAlive, sameProcess, startOf } from "../src/proc.mjs";
 import { isAlive, isHolding } from "../src/session.mjs";
-import { HOME_NAME, appendStatus } from "../src/store.mjs";
+import { HOME_NAME, appendStatus, homeDir, withHomeLock } from "../src/store.mjs";
 import { CHARACTERS, SHIPS, idOf, nameOf, pickName, running, taskOfQuestion, unpark } from "../src/supervisor.mjs";
 import { draftIn, watching } from "../src/tmux.mjs";
 import { git, sandbox } from "./helpers.mjs";
@@ -446,4 +446,29 @@ test("callAt finds when a tool call went into a transcript", () => {
   assert.equal(callAt(entries, "toolu_1"), Date.parse("2026-11-15T15:24:56.684Z"));
   assert.equal(callAt(entries, "toolu_2"), null);
   assert.equal(callAt(entries, undefined), null);
+});
+
+test("a home's lock: one taken over as abandoned is the new holder's to release, and one a clock left in the future is abandoned", (t) => {
+  const was = process.env.ROLLCALL_HOME;
+  process.env.ROLLCALL_HOME = mkdtempSync(join(tmpdir(), "rc-lock-"));
+  t.after(() => { rmSync(process.env.ROLLCALL_HOME, { recursive: true, force: true }); if (was === undefined) delete process.env.ROLLCALL_HOME; else process.env.ROLLCALL_HOME = was; });
+  const lock = join(homeDir("alpha"), ".home.lock");
+  const aged = (ms) => { const at = new Date(Date.now() + ms); utimesSync(lock, at, at); };
+
+  // The clock jumps ahead while the first holder works: a second takes the lock, and still has it when the first ends.
+  withHomeLock("alpha", () => {
+    aged(-10_000);
+    rmSync(lock, { recursive: true });
+    mkdirSync(lock);
+    writeFileSync(join(lock, "second"), "");
+  });
+  assert.deepEqual(readdirSync(lock), ["second"]);
+  assert.equal(withHomeLock("alpha", () => 1), null, "held: no third gets in");
+  aged(-10_000);
+  assert.deepEqual(withHomeLock("alpha", () => readdirSync(lock).length), { out: 1 }, "its holder crashed: taken over");
+  assert.equal(existsSync(lock), false, "and released");
+
+  mkdirSync(lock);
+  aged(3600_000);
+  assert.deepEqual(withHomeLock("alpha", () => 1), { out: 1 });
 });
