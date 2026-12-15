@@ -3058,7 +3058,7 @@ test("watchdog: two windows on one task freeze its supervisor's launches, and wh
 
   // The worker dies: the resume rollcall owes it stays queued, and is not spent.
   w.tmux("kill-session", "-t", "=sv-alpha");
-  const run = watcher(w);
+  const run = watcher(w, { ROLLCALL_STARTING_MS: "100" });
   t.after(() => run.proc.kill());
   await until(() => kinds(w).includes("exited"), { timeout: 5000 });
   await sleep(500);
