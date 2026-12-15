@@ -387,6 +387,18 @@ test("running: one fold of a worker's status log", () => {
   assert.deepEqual([launched.launch.mode, launched.launch.model, launched.launch.effort, launched.turn.bg, launched.turn.last], ["auto", "opus", "high", [1], "done"]);
 });
 
+test("a clock that steps (WSL, a laptop back from sleep) leaves a running process the same one", { skip: process.platform !== "linux" && "ps reads its start off the clock on Linux only" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rc-clock-"));
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; rmSync(dir, { recursive: true, force: true }); });
+  // ps on Linux adds a process's age to the boot time, which moves with the clock: an hour later at each look here.
+  writeFileSync(join(dir, "ps"), `#!/bin/sh\necho x >> ${dir}/n\ndate -u -d "@$(( $(date +%s) + 3600 * $(wc -l < ${dir}/n) ))" "+%a %b %e %H:%M:%S %Y"\n`, { mode: 0o755 });
+  process.env.PATH = `${dir}:${path}`;
+  const start = startOf(process.pid);
+  assert.equal(sameProcess(process.pid, start), true);
+  assert.equal(isHolding({ pid: process.pid, pidStart: start }), true, "a supervisor still holds its name");
+});
+
 test("a process is its id and its start time: a reused id is another process", () => {
   const start = startOf(process.pid);
   assert.ok(Number.isInteger(start) && start <= Date.now() && start > Date.now() - 3600_000, "ps gives this process's start");
