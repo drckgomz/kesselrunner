@@ -23,10 +23,17 @@ const WRAPPERS = new Set([
 ]);
 
 /**
- * When process `pid` started, in ms (whole seconds), or null when it is gone or ps cannot say. In UTC, so a
- * change of time zone leaves a running process the same one.
+ * When process `pid` started, or null when it is gone or ps cannot say. On Linux in ms since boot, from /proc: ps adds
+ * that to a boot time that moves with the clock, so on WSL, whose clock steps, a live supervisor read as dead within
+ * minutes. Elsewhere in ms since the epoch (whole seconds), in UTC, so a change of time zone leaves it the same one.
  */
 export function startOf(pid) {
+  if (process.platform === "linux") {
+    try {
+      const s = readFileSync(`/proc/${pid}/stat`, "utf8"); // "pid (comm) state ppid ...", and comm may hold spaces
+      return Number(s.slice(s.lastIndexOf(")") + 2).split(" ")[19]) * 10;
+    } catch { return null; }
+  }
   try {
     const out = childProcess().execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000, env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
@@ -35,6 +42,9 @@ export function startOf(pid) {
     return Number.isFinite(at) ? at : null;
   } catch { return null; }
 }
+
+/** A start counted from boot, not from the epoch (which an older rollcall recorded on Linux too). */
+const sinceBoot = (start) => start < 1e11;
 
 // ps can read a process's start a moment off from the boot it came after.
 const BOOT_SLACK_MS = 5_000;
@@ -47,6 +57,7 @@ const BOOT_SLACK_MS = 5_000;
 export function pidAlive(pid, start) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try { process.kill(pid, 0); } catch (e) { if (e.code !== "EPERM") return false; }
+  if (start && sinceBoot(start)) return startOf(pid) === start;
   return !start || start >= Date.now() - uptime() * 1000 - BOOT_SLACK_MS;
 }
 
@@ -57,7 +68,8 @@ export function pidAlive(pid, start) {
  */
 export function sameProcess(pid, start) {
   if (!pidAlive(pid, start)) return false;
-  if (!start) return true;
+  // pidAlive compared a start since boot already; on Linux one from the epoch has nothing steady to compare with.
+  if (!start || sinceBoot(start) || process.platform === "linux") return true;
   const now = startOf(pid);
   return now === null || now === start;
 }

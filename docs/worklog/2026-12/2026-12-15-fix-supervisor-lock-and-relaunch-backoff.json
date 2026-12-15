@@ -1,0 +1,1 @@
+{"date":"2026-12-15","project":"kesselrunner","summary":"rollcall never starts a second copy of a running supervisor, and one that keeps failing to start is tried after 1, 5 and 15 minutes, then left for the owner with an alert.","pr":1,"why":"A supervisor stuck at the trust prompt was relaunched about every 30 s: 33 stuck windows."}

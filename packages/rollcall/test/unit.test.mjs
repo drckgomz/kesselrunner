@@ -401,7 +401,9 @@ test("a clock that steps (WSL, a laptop back from sleep) leaves a running proces
 
 test("a process is its id and its start time: a reused id is another process", () => {
   const start = startOf(process.pid);
-  assert.ok(Number.isInteger(start) && start <= Date.now() && start > Date.now() - 3600_000, "ps gives this process's start");
+  const linux = process.platform === "linux"; // there it counts from boot, which no clock moves
+  const now = linux ? uptime() * 1000 : Date.now();
+  assert.ok(Number.isInteger(start) && start <= now + 1000 && start > now - 3600_000, "this process's start");
   assert.equal(start, startOf(process.pid), "and the same one each time");
   assert.equal(pidAlive(process.pid), true, "no recorded start: the id alone");
   assert.equal(pidAlive(process.pid, start), true);
@@ -413,7 +415,8 @@ test("a process is its id and its start time: a reused id is another process", (
   assert.equal(startOf(99_999_999), null);
 
   // The Mac stayed up and the id came round: only the start time tells.
-  assert.equal(pidAlive(process.pid, start + 1000), true, "the check every hook makes spawns nothing and cannot see this");
+  assert.equal(pidAlive(process.pid, start + 1000), !linux, "the check every hook makes spawns nothing, so off Linux it cannot see this");
+  if (linux) assert.equal(sameProcess(process.pid, Date.now()), true, "a start an older rollcall recorded, off the clock: the id alone");
   assert.equal(sameProcess(process.pid, start), true);
   assert.equal(sameProcess(process.pid, start + 1000), false);
   assert.equal(sameProcess(process.pid), true, "no recorded start: the id alone");

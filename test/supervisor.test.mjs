@@ -2825,7 +2825,7 @@ async function deadSupervisor(t) {
   write(join(w.sb.root, "fake-trust"), "");
   /** Minutes pass: the last start, and the moment it was made, are that much older. */
   const pass = (minutes) => {
-    for (const name of ["back", "relaunch"]) {
+    for (const name of ["back", "starting", "relaunch"]) {
       const x = homeFile(w, name, "falcon");
       if (x) write(join(w.sb.home, "_supervisors/falcon", `${name}.json`), JSON.stringify({ ...x, at: x.at - minutes * 60_000 }));
     }
@@ -2889,7 +2889,7 @@ test("one supervisor per name: falcon resume from several terminals at once star
   const w = await falconSupervisor(t);
   await w.sup.crash();
   w.tmux("kill-window", "-t", "=sv-falcon:=falcon");
-  rmSync(join(w.sb.home, "_supervisors/falcon/back.json"), { force: true }); // its first start is long over
+  rmSync(join(w.sb.home, "_supervisors/falcon/starting.json"), { force: true }); // its first start is long over
   const opened = await Promise.all([1, 2, 3, 4].map(() => new Promise((res) => {
     const p = spawn(process.execPath, [FALCON, "resume", "falcon"], { cwd: w.sb.main, stdio: "ignore", env: { ...w.falconEnv } });
     p.on("exit", res);

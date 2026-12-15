@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { BIN, P, currentSession } from "./session.mjs";
 import * as store from "./store.mjs";
-import { noBrowser, statusLine } from "./supervisor.mjs";
+import { holderOf, noBrowser, statusLine } from "./supervisor.mjs";
 import * as tmux from "./tmux.mjs";
 
 const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
@@ -101,6 +101,11 @@ export function comeBack(h, fallback = process.cwd()) {
  */
 export const markBack = (h) => store.writeHomeFile(h, "back", { at: Date.now() });
 
+/** Records that supervisor `h` starts now, until its Claude Code quits: for BACK_START_MS no one else starts it. */
+const markStarting = (h) => store.writeHomeFile(h, "starting", { at: Date.now() });
+/** Whether a start of `h` is under way: its window runs its shell before Claude Code, so it looks dead and is not. */
+export const isStarting = (h, now = Date.now()) => now - (store.readHomeFile(h, "starting")?.at ?? 0) < BACK_START_MS;
+
 /**
  * Takes supervisor `h` out of parking, under its home's lock, so its watcher (watch.mjs), which brings it
  * back for news under the same lock, never does it too. Returns whether it was parked.
@@ -108,7 +113,7 @@ export const markBack = (h) => store.writeHomeFile(h, "back", { at: Date.now() }
 export function unparkHome(h) {
   const r = store.withHomeLock(h, () => {
     const was = !!store.readHomeFile(h, "parked");
-    if (was) markBack(h);
+    if (was) { markBack(h); markStarting(h); }
     store.writeHomeFile(h, "parked", null);
     return was;
   });
@@ -148,6 +153,8 @@ export function writeWindow(h, back, { prompt = null } = {}) {
       ? `${claude} --resume ${q(back.session)} --settings ${q(settings)}${first}`
       : `${claude} --session-id ${q(back.session)} --settings ${q(settings)} -n ${q(h)} ${q(`/supervisor ${h}`)}`,
     "code=$?",
+    // The start is over: this name may start again at once (startOnce).
+    `rm -f ${q(join(dir, "starting.json"))}`,
     `if [ "$code" -ne 0 ] && [ $(( $(date +%s) - started )) -lt 15 ]; then printf '\\n[falcon] Claude Code stopped (exit %s). Press Enter to close this tab.\\n' "$code"; read -r _; fi`,
     // Only the terminals on this window: one showing a worker stays where it is.
     `${t(`list-clients -t ${q(`=${tmux.sessionName(h)}`)} -F '#{client_name} #{window_name}'`)} 2>/dev/null | while read -r c w; do [ "$w" = ${q(h)} ] && ${t('detach-client -t "$c"')}; done`,
@@ -163,10 +170,40 @@ const shellRun = (script) => [process.env.SHELL || "/bin/zsh", "-lic", `. ${q(sc
 
 /** Starts `back` in the supervisor's window, first in its home's session (made when there is none). Returns tmux's { ok, err }. */
 export function startWindow(h, back, opts = {}) {
+  markStarting(h);
   const script = writeWindow(h, back, opts);
   const r = tmux.runInWindow(h, h, back.cwd, shellRun(script), { first: true });
   if (r.ok) tmux.setTabs(h, new Map([[h, tmux.supervisorTab(h)]]));
   return r;
+}
+
+// How long a start may take to show its Claude Code in the window.
+const BACK_START_MS = 20_000;
+
+/**
+ * The one way supervisor `h` starts, under its home's lock, so there are never two: refused while its window runs, a
+ * live session holds it, or another start is under way (starting.json, which a starter that crashed leaves behind
+ * for BACK_START_MS only). `how(parked)` says what starts, { back, prompt }, or null to call it off. Returns
+ * { ok, err, alive ("window", "session" or "starting" when refused) }.
+ */
+export function startOnce(h, how) {
+  const r = store.withHomeLock(h, () => {
+    tmux.forget(h);
+    const alive = tmux.windowOf(h, h)?.alive ? "window" : holderOf(h) ? "session"
+      : isStarting(h) ? "starting" : null;
+    if (alive) return { ok: false, alive, err: alive === "starting" ? "it is starting already: try again in a few seconds" : "it already runs" };
+    const parked = store.readHomeFile(h, "parked");
+    const start = how(parked);
+    if (!start) return { ok: false, err: "called off" };
+    if (start.back.resume) markBack(h);
+    store.writeHomeFile(h, "parked", null);
+    const started = startWindow(h, start.back, { prompt: start.prompt ?? null });
+    // starting.json stays: a tmux too slow to answer may still open the window.
+    if (!started.ok && parked) store.writeHomeFile(h, "parked", { ...parked, failed: started.err });
+    return started;
+  });
+  store.pokeWatcher(h);
+  return r?.out ?? { ok: false, err: "its files are busy: try again" };
 }
 
 /**
@@ -175,6 +212,7 @@ export function startWindow(h, back, opts = {}) {
  * `idle` is how long its conversation had been quiet; `open` how many tasks are open. Returns tmux's { ok, err }.
  */
 export function parkWindow(h, { idle, open }) {
+  store.writeHomeFile(h, "starting", null); // its pane is replaced, so its script never gets to say it ended
   const parked = join(store.homeDir(h), "parked.sh");
   const m = Math.max(1, Math.round(idle / 60_000));
   const quiet = m < 60 ? `${m} minutes` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
