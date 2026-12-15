@@ -271,8 +271,23 @@ export function workerDir(h, id) {
   mkdirSync(d, { recursive: true });
   return d;
 }
-/** Runs `fn` under a lock of one task's worker, so two callers never bring back its parked worker twice. Null when it stays busy. */
-export const withWorkerLock = (h, id, fn) => withDirLock(join(workerDir(h, id), ".unpark.lock"), fn);
+/**
+ * Runs `fn` under the lock every start of one task's worker takes: its result as { out }, or null while another start
+ * runs. It names its holder's process, so it lasts as long as that start does (one can take minutes, and WSL's clock
+ * steps, so an age proves nothing) and a crashed holder's is free at once. Not reentrant.
+ */
+export function withWorkerLock(h, id, fn) {
+  const dir = workerDir(h, id);
+  const p = join(dir, "starting.json");
+  const got = withDirLock(join(dir, ".unpark.lock"), () => {
+    const cur = readJson(p);
+    if (cur && sameProcess(cur.pid, cur.start)) return false;
+    writeJson(p, { pid: process.pid, start: startOf(process.pid) });
+    return true;
+  });
+  if (!got?.out) return null;
+  try { return { out: fn() }; } finally { rmSync(p, { force: true }); }
+}
 
 // What a task's worker did, from its hooks: one JSON line per event, newest last.
 const statusPath = (h, id) => join(homeDir(h), "status", `${safeId(id)}.jsonl`);

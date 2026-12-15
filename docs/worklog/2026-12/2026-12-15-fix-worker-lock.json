@@ -1,0 +1,1 @@
+{"date":"2026-12-15","project":"kesselrunner","summary":"rollcall never starts a second worker on a task: every start takes a lock that names its process, and is refused while the worker, its window or its session still runs.","pr":2,"why":"Starts that raced, a slow tmux or a lapsed lock could put two workers, or two processes of one session, on a task."}

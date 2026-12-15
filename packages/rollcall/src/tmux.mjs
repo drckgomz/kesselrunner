@@ -157,13 +157,17 @@ export const windows = (h) => new Map((listing(h) ?? []).map((w) => [w.name, w.i
 /**
  * Runs `argv` in the window named `name` (a task's, or with `first` the supervisor's own, which goes in
  * front): a new window (and the home's tmux session, the first time), or the existing one's pane replaced
- * (`respawn-pane -k` ends whatever ran there). Returns { ok, err }.
+ * (`respawn-pane -k` ends whatever ran there; with `keep` a window that runs something is left alone, and the answer
+ * says `alive`). Returns { ok, err, alive }.
  */
-export function runInWindow(h, name, cwd, argv, { first = false } = {}) {
+export function runInWindow(h, name, cwd, argv, { first = false, keep = false } = {}) {
+  const respawn = (x) => keep && x.alive
+    ? { ok: false, alive: true, out: "", err: "its window runs something already" }
+    : tmux(["respawn-pane", "-k", "-t", x.pane, "-c", cwd, "--", ...argv]);
   const s = sessionName(h);
   const w = windowOf(h, name);
   forget(h);
-  if (w) return tmux(["respawn-pane", "-k", "-t", w.pane, "-c", cwd, "--", ...argv]);
+  if (w) return respawn(w);
   let has = tmux(["has-session", "-t", `=${s}`]);
   // The socket is gone but its server still runs (something deleted the file): bring the socket back rather
   // than start a second server, whose windows the first one's terminals would never show.
@@ -179,7 +183,7 @@ export function runInWindow(h, name, cwd, argv, { first = false } = {}) {
     // one beside it once grew to 34 supervisors.
     if (!again && !listing(h)) return { ok: false, out: "", err: "rollcall's tmux server did not list its windows: try again shortly" };
     forget(h);
-    if (again) return tmux(["respawn-pane", "-k", "-t", again.pane, "-c", cwd, "--", ...argv]);
+    if (again) return respawn(again);
     return tmux(["new-window", "-d", ...(first ? ["-b", "-t", `=${s}:^`] : ["-t", `=${s}:`]), "-n", name, "-c", cwd, "--", ...argv]);
   }
   const why = absence(has.err);

@@ -103,7 +103,7 @@ if (resume !== undefined) {
     // A v2 worker was told to report by message; that path is gone.
     ...(w?.legacy ? [`It runs in a tmux window now, and reporting changed: send no messages. Report with \`${rc} task set ${task.id} ...\` alone (the supervisor hears it); AskUserQuestion goes to the owner's picker and their answer comes back typed; a "[rollcall] The supervisor left you a message" line means run \`${rc} inbox\`; a handoff is \`${rc} task handoff ${task.id} --file <file>\`.`] : []),
   ].join(" ");
-  const r = launch(task, { prompt: nudge, resume: true, session, mode, ...workerModel(task) });
+  const r = launch(task, { prompt: nudge, resume: true, session, since: w?.launchedAt, mode, ...workerModel(task) });
   if (!r.ok) die(`could not resume ${task.id}'s worker: ${r.err}`);
   process.stdout.write(`${task.id}: worker ${r.session.slice(0, 8)} resumed in tmux (${tmux.sessionName(task.home)}, window ${task.id})\n  watch it: rollcall attach ${task.id}\n`);
   if (finished) process.stdout.write(`  ${task.id} stays ${task.state}; its window closes ${Math.round(closeAfterMs() / 60_000)}m after the worker's last turn\n`);
@@ -128,7 +128,7 @@ const a = adapter(harnessOf(task));
 // Claude Code is the supervisor's own harness, so it is there; another is checked before its window opens.
 const ready = a.name === "claude" ? { ok: true } : a.available();
 if (!ready.ok) die(`${task.id} runs on ${a.title}, which cannot start a worker: ${ready.err}`);
-const r = launch(task, { prompt: brief, mode, name, ...on });
+const r = launch(task, { prompt: brief, replace: fresh !== undefined, since: w?.launchedAt, mode, name, ...on });
 if (!r.ok) die(`could not start ${task.id}'s worker: ${r.err}`);
 if (fresh !== undefined) await freshTaken(task);
 const runsOn = [a.name !== "claude" && `on ${a.title}`, a.models.map(on.model), on.effort && `${on.effort} effort`, mode && `${mode} mode`].filter(Boolean).join(", ");

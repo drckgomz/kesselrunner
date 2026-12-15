@@ -2994,8 +2994,17 @@ test("one worker per task: a session that still runs outside its window is not r
   const r = w.start(["t1", "--resume", "its window is gone"]);
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stderr, /still runs/);
+  assert.equal(w.start(["t1", "--fresh", "replace it"]).code, 1, "nor is a fresh worker started beside it");
   assert.equal(w.claude.runs().length, 1);
   await left.crash();
   assert.equal(w.start(["t1", "--resume", "now it is gone"]).code, 0, "a crash leaves nothing that blocks the next start");
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+});
+
+test("one worker per task: a start that died before its session came up does not count as starting once the clock went back", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  appendFileSync(join(w.sb.home, "_supervisors/alpha/status/t1.jsonl"), `${JSON.stringify({ at: Date.now() + 3600_000, ev: "launch", session: w.task().sessions[0].id })}\n`);
+  const r = w.start(["t1", "--resume", "the clock went back"]);
+  assert.equal(r.code, 0, r.stderr);
   await until(() => w.claude.runs().length === 2, { timeout: 5000 });
 });

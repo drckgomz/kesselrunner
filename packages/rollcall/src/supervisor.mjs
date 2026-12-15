@@ -233,7 +233,7 @@ export function workerState(t, now = Date.now()) {
   const w = tmux.windowOf(t.home, t.id);
   const r = running(store.readStatus(t.home, t.id));
   const idle = r.turn?.ev === "idle";
-  const booting = isBooting(w, r, now);
+  const booting = isBooting(w, r);
   const alive = !!w?.alive || booting;
   let dialog = null;
   try { dialog = statSync(dialogFlag(t.home, t.id)).mtimeMs; } catch {}
@@ -261,9 +261,9 @@ export const bootMs = () => msEnv("ROLLCALL_BOOT_MS", 3 * 60_000);
  * while the pane shows a shell, as a dead worker's does. Read as dead, a resumed finished task's window was closed
  * under it and words for a starting worker launched it a second time; it counts as running until bootMs() passes.
  */
-function isBooting(w, r, now) {
+function isBooting(w, r) {
   if (!w || w.alive || w.dead || !r.launch || r.started || r.last !== r.launch) return false;
-  return now - r.launch.at < bootMs();
+  return !store.past(r.launch.at, bootMs());
 }
 
 // ---------------------------------------------------------------- a finished task's window
@@ -432,9 +432,44 @@ export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BI
  * first prompt (the brief), or with `resume` its last session again, or the earlier one `session` names (with
  * `prompt` as the owner's words or a nudge), each on the harness it ran on. A resumed worker whose worktree gc removed
  * gets it back first. `model` and `effort` go on its command line where its harness takes them (else the harness's
- * own choice). Records the session, and its harness, on the task. Returns { ok, session, err }.
+ * own choice). Records the session, and its harness, on the task.
+ *
+ * The one way a worker starts (but for Enter in its parked tab, which runs its launch script in that same window),
+ * under its task's lock, so a task never has two: refused while its worker runs (one it
+ * is to `replace` is ended first), while its session runs in a process no window shows, and when something launched
+ * it after `since` (the launch the caller looked at). Returns { ok, session, err, already (refused for one of those) }.
  */
-export function launch(t, { prompt, resume = false, session: pick = null, mode = null, name = null, model = null, effort = null }) {
+export function launch(t0, { replace = false, since = null, ...how }) {
+  const r = store.withWorkerLock(t0.home, t0.id, () => {
+    const t = store.readTask(t0.home, t0.id) ?? t0; // the caller's may be from before another start
+    const err = occupied(t, { replace, since, pick: how.session });
+    return err ? { ok: false, already: true, err } : openWindow(t, { ...how, keep: !replace });
+  });
+  return r?.out ?? { ok: false, already: true, err: "another start of its worker is under way" };
+}
+
+const launchedSince = (t, at) => at != null && (running(store.readStatus(t.home, t.id)).launch?.at ?? 0) > at;
+// How long a worker that was just stopped gets to exit: it runs its SessionEnd hooks first.
+const EXIT_MS = 2_000;
+
+/** Why task `t`'s worker cannot start now, or null. One to `replace` is ended here, so its conversation never has two processes. */
+function occupied(t, { replace, since, pick }) {
+  if (launchedSince(t, since)) return "something else started it just now";
+  tmux.forget(t.home);
+  if (workerState(t)?.alive) {
+    if (!replace) return "its worker is running already";
+    tmux.runInWindow(t.home, t.id, t.worktree, ["/bin/sh"]); // ends it, and keeps the window for terminals that show it
+  }
+  // A v2 worker is a background session, which openWindow() stops.
+  const ids = t.sessions.filter((s, i) => s.tmux && (i === t.sessions.length - 1 || s.id === pick)).flatMap((s) => [s.id, s.thread]);
+  const left = () => ids.map(currentSession).find(isHolding);
+  for (let ms = 0; ms < EXIT_MS && left(); ms += 100) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  const g = left();
+  return g ? `its session ${short(g.id)} still runs outside its window (process ${g.pid})` : null;
+}
+
+/** Opens the worker's window on its harness, for launch. */
+function openWindow(t, { prompt, resume = false, session: pick = null, mode = null, name = null, model = null, effort = null, keep = false }) {
   if (!tmux.available()) return { ok: false, err: "tmux is not installed (brew install tmux)" };
   // An archived task's worktree comes back only with its saved work: restore does both, then resumes the worker.
   if (t.archived) return { ok: false, err: `${t.id} is archived: rollcall task restore ${t.id} brings back its worktree and its worker` };
@@ -452,8 +487,8 @@ export function launch(t, { prompt, resume = false, session: pick = null, mode =
   launching(t, prompt, { fresh: session !== last?.id });
   // Another session than the last starts with a context of its own: the last one's use and cap flag are not its.
   if (session !== last?.id) { clearCap(t.home, t.id); store.writeHomeFile(t.home, `context-${t.id}`, null); }
-  const r = tmux.runInWindow(t.home, t.id, t.worktree, paneCommand(script));
-  if (!r.ok) return { ok: false, err: r.err || "tmux could not open the window" };
+  const r = tmux.runInWindow(t.home, t.id, t.worktree, paneCommand(script), { keep });
+  if (!r.ok) return { ok: false, already: r.alive, err: r.err || "tmux could not open the window" };
   // Its tab reads right at once; the supervisor's status line adds its state and color within seconds.
   tmux.setTabs(t.home, new Map([[t.id, { tab: label(t) }]]));
   store.appendStatus(t.home, t.id, { ev: "launch", session, resume, harness, mode: MODES.has(mode) ? mode : null, model, effort });
@@ -576,13 +611,12 @@ export function unpark(t, prompt, w = workerState(t), { kind = "notice", mode = 
   // and the watcher brings back a parked worker whose task is worked again): the first brings it back, and the
   // other, seeing a launch newer than the worker it looked at, hears `already` and puts what it carries on the
   // queue, so the owner's words never lose to rollcall's notice.
-  const r = store.withWorkerLock(t.home, t.id, () => {
-    if (w?.launchedAt != null && (running(store.readStatus(t.home, t.id)).launch?.at ?? 0) > w.launchedAt) return { ok: true, already: true };
-    const why = freshDue(t, w);
-    if (why) return goFresh(t, w, why, prompt, kind);
-    return launch(t, { prompt, resume: true, mode: mode ?? w?.mode ?? null, model: w?.model, effort: w?.effort });
-  });
-  return r?.out ?? { ok: true, already: true };
+  if (launchedSince(t, w?.launchedAt)) return { ok: true, already: true };
+  const why = freshDue(t, w);
+  if (why) return goFresh(t, w, why, prompt, kind);
+  // A caller that saw it running means to restart it (endWait, at a usage limit).
+  const r = launch(t, { prompt, resume: true, replace: !!w?.alive, since: w?.launchedAt, mode: mode ?? w?.mode ?? null, model: w?.model, effort: w?.effort });
+  return r.already ? { ok: true, already: true } : r;
 }
 
 // ---------------------------------------------------------------- fresh starts
@@ -685,8 +719,10 @@ export function freshUndo(t0) {
   const { t, pending } = r.out;
   const w = workerState(t);
   if (!isOpen(t) || !w || w.stopped || w.session !== t.fresh.session) return null;
-  if (w.alive) { for (const p of pending) enqueue(t, p.kind === "words" ? "words" : "notice", p.text); return null; }
-  return launch(t, { prompt: pending.map((p) => p.text).join("\n\n") || null, resume: true, mode: w.mode, model: w.model, effort: w.effort });
+  const back = w.alive ? { already: true } : launch(t, { prompt: pending.map((p) => p.text).join("\n\n") || null, resume: true, mode: w.mode, model: w.model, effort: w.effort });
+  if (!back.already) return back;
+  for (const p of pending) enqueue(t, p.kind === "words" ? "words" : "notice", p.text);
+  return null;
 }
 
 // ---------------------------------------------------------------- the owner's words, typed
