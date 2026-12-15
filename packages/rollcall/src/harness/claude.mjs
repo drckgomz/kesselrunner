@@ -4,7 +4,6 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { dialogFlag, keyQuietMs } from "../delivery.mjs";
 import { launchLines } from "../checkout.mjs";
@@ -13,6 +12,7 @@ import * as store from "../store.mjs";
 import { TASK_ENV, capFlag, noBrowser, statusLine, wantsBrowser } from "../supervisor.mjs";
 import * as tmux from "../tmux.mjs";
 import { effortOk } from "./efforts.mjs";
+import { accountDir, accountOf, accountStateFile } from "../accounts.mjs";
 
 export const name = "claude";
 export const title = "Claude Code";
@@ -45,7 +45,7 @@ export const models = { ok: modelOk, map: (m) => (modelOk(m) && !/^(gpt|o\d|code
  */
 export function trusted(t) {
   let config;
-  try { config = JSON.parse(readFileSync(join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json"), "utf8")); } catch { return null; }
+  try { config = JSON.parse(readFileSync(accountStateFile(accountOf(t)), "utf8")); } catch { return null; }
   return [t.repo?.main, t.worktree].some((d) => config.projects?.[d]?.hasTrustDialogAccepted === true);
 }
 
@@ -130,8 +130,11 @@ export function writeLaunch(t, { prompt, resume = false, session: pick = null, m
   const browser = wantsBrowser(t);
   const files = store.filesDir(t.home, t.id);
   if (browser) mkdirSync(files, { recursive: true });
+  // A task on another Claude account (`--account b`) runs on that account's config folder, logged in to its own plan.
+  const account = accountDir(accountOf(t));
   const lines = [
     ...preamble(t, { browser, files }),
+    ...(account ? [`export CLAUDE_CONFIG_DIR=${q(account)}`] : []),
     resume
       ? `${q(bin())} --resume ${q(session)} --settings ${q(settings)}${permission}${first}`
       : `${q(bin())} --session-id ${q(session)} --settings ${q(settings)}${permission}${name ? ` -n ${q(name)}` : ""}${first}`,

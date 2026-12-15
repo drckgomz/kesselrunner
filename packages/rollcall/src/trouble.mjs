@@ -113,7 +113,13 @@ export const openBlockers = () => store.readTrouble().open;
  * "usage-codex" Codex's, which holds only the tasks that run there.
  */
 export const USAGE_KINDS = ["usage", "usage-codex"];
-export const isUsage = (kind) => USAGE_KINDS.includes(kind);
+/** Another Claude account's limit (`task new --account b`): "usage-claude-b", which holds only its own tasks. */
+const OTHER_ACCOUNT = /^usage-claude-([a-z0-9]{1,16})$/;
+export const isUsage = (kind) => USAGE_KINDS.includes(kind) || OTHER_ACCOUNT.test(kind ?? "");
+/** The blocker's name for the owner: NAMES, or "Claude B's usage limit". */
+export const kindName = (kind) => NAMES[kind] ?? (OTHER_ACCOUNT.test(kind ?? "") ? `Claude ${OTHER_ACCOUNT.exec(kind)[1].toUpperCase()}'s usage limit` : kind);
+/** Who a usage blocker stops, for its notices: "Codex", "Claude B", or "" for the default Claude account. */
+const planOf = (kind) => (kind === "usage-codex" ? "Codex" : OTHER_ACCOUNT.test(kind ?? "") ? `Claude ${OTHER_ACCOUNT.exec(kind)[1].toUpperCase()}` : "");
 /** Whether Claude itself is refusing work now: news for a supervisor's model waits for this to end. */
 export const paused = () => !!openBlockers().usage;
 
@@ -172,7 +178,7 @@ export function assess(f, open, now) {
   // Spotlight stays read-only after the disk has room again, so it is a cause of its own, closed only by mdutil's word.
   if (f.spotlightReadOnly === true) { if (!open.spotlight) want.push({ kind: "spotlight" }); }
   else if (f.spotlightReadOnly === false && open.spotlight) gone.push("spotlight");
-  for (const k of USAGE_KINDS) if (open[k] && now >= (open[k].until ?? open[k].since + retryMs()) + graceMs()) gone.push(k);
+  for (const k of Object.keys(open).filter(isUsage)) if (open[k] && now >= (open[k].until ?? open[k].since + retryMs()) + graceMs()) gone.push(k);
   return { want, gone };
 }
 
@@ -226,7 +232,7 @@ export function clock(at, now = Date.now()) {
 /** What a task's tab says while it waits: "paused until 2:20 PM", "waits on disk space", "waits on `curl ...`". */
 export function waitLabel(wait, now = Date.now()) {
   if (isUsage(wait.on)) return wait.until ? `paused until ${clock(wait.until, now)}` : "paused at the usage limit";
-  if (wait.on) return `waits on ${NAMES[wait.on]}`;
+  if (wait.on) return `waits on ${kindName(wait.on)}`;
   return `waits on ${wait.why ?? `\`${store.clip(wait.check, 40)}\``}`;
 }
 
@@ -261,12 +267,12 @@ const CLEAR = (kind) => `Already fixed? rollcall blockers clear ${kind}`;
 
 /** What the owner hears of blocker `b`, once. The disk's notice comes from `rollcall clean --low-disk`, with its list. */
 function notice(b, now) {
-  if (isUsage(b.kind)) return `${(b.text ?? (b.kind === "usage" ? "Claude's usage limit stopped your workers" : "Codex's usage limit stopped its workers")).replace(/\.?$/, ".")} ${b.until ? `rollcall resumes them after ${clock(b.until, now)}.` : `rollcall tries them again every ${Math.round(retryMs() / 60_000)} minutes.`} ${CLEAR(b.kind)}`;
+  if (isUsage(b.kind)) return `${(b.text ?? (b.kind === "usage" ? "Claude's usage limit stopped your workers" : `${planOf(b.kind)}'s usage limit stopped its workers`)).replace(/\.?$/, ".")} ${b.until ? `rollcall resumes them after ${clock(b.until, now)}.` : `rollcall tries them again every ${Math.round(retryMs() / 60_000)} minutes.`} ${CLEAR(b.kind)}`;
   if (b.kind === "billing") return `GitHub would not start jobs over billing${b.text ? `: "${store.clip(b.text, 200)}"` : ""}. Fix it under Billing and plans on GitHub${b.run ? `: rollcall retries by itself, and what waits on it goes on. ${CLEAR("billing")}` : ", then run rollcall blockers clear billing."}`;
   if (b.kind === "memory") return `Memory is low (${b.pct}% free). rollcall closed the test browsers nothing uses; anything that ran out comes back by itself.`;
   if (b.kind === "spotlight") return `Spotlight's index went read-only, which macOS does when the disk runs low and keeps after space returns, so Cmd-Space stops finding apps. Run this in Terminal, with your password: ${SPOTLIGHT_FIX}. Spotlight then rebuilds its index, and rollcall sees it is back.`;
   if (b.kind === "power") return `The Mac is on battery${b.pct ? ` at ${b.pct}%` : ""}${b.shipping ? " with a ship running: a sleep stalls it until it wakes" : ""}. Plug it in, and what waits on power goes on.`;
-  return `${NAMES[b.kind]} stopped work.`;
+  return `${kindName(b.kind)} stopped work.`;
 }
 
 const isNews = (told, kind, now) => now - (told[kind] ?? 0) >= TELL_AGAIN_MS;
@@ -283,7 +289,7 @@ function tell(now, clean) {
     }
     if (b.kind === "memory") clean("--sweep");
     const fresh = isNews(told, b.kind, now);
-    if (fresh) notify(`rollcall: ${NAMES[b.kind]}`, notice(b, now));
+    if (fresh) notify(`rollcall: ${kindName(b.kind)}`, notice(b, now));
     heard(b.kind, now, fresh);
   }
 }
@@ -314,7 +320,7 @@ export function diskRunEnded({ freed, found }, now = Date.now()) {
 /** One line per open blocker, for the status line. */
 export function lines(now = Date.now()) {
   return Object.values(openBlockers()).map((b) => {
-    if (isUsage(b.kind)) return b.until ? `${b.kind === "usage" ? "" : "Codex "}usage limit: workers resume after ${clock(b.until, now)}` : "usage limit: rollcall tries again shortly";
+    if (isUsage(b.kind)) return b.until ? `${planOf(b.kind) ? `${planOf(b.kind)} ` : ""}usage limit: workers resume after ${clock(b.until, now)}` : "usage limit: rollcall tries again shortly";
     if (b.kind === "disk") return `disk: ${b.gb ?? "?"} GB free${b.total ? `, rollcall clean lists ${b.total} for your yes` : ""}`;
     if (b.kind === "billing") return b.run ? "GitHub billing refuses jobs: rollcall retries by itself" : "GitHub billing refuses jobs: rollcall blockers clear billing once fixed";
     if (b.kind === "spotlight") return `Spotlight read-only, Cmd-Space misses apps: ${SPOTLIGHT_FIX}`;
