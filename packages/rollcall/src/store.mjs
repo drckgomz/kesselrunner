@@ -25,7 +25,7 @@
 // O_APPEND lines. Views (who is live, what is unread) are computed on read.
 import {
   appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync,
-  readSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync,
+  readSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -123,18 +123,37 @@ export function listTasks(h) {
   return readJsonDir(tasksDir(h)).map((t) => ({ ...t, home: h })).sort((a, b) => a.n - b.n);
 }
 
-/** A mkdir lock (atomic): `fn`'s result as { out }, or null when it stays busy. A lock older than 5 s is a crashed holder's. */
+/**
+ * Whether `at` is `ms` ago or more. A moment in the future (a second's slack: file times are coarser) comes from a
+ * clock that has gone back since, as WSL's does, and counts as past: nothing waits for that clock to catch up.
+ */
+export const past = (at, ms) => { const d = Date.now() - at; return d >= ms || d < -1000; };
+
+/**
+ * A mkdir lock (atomic): `fn`'s result as { out }, or null when it stays busy. A lock older than 5 s is a crashed
+ * holder's. A file in it names its holder, who alone releases it: one taken over meanwhile (a slow holder, a clock
+ * that jumped) is the next holder's.
+ */
 function withDirLock(p, fn) {
   mkdirSync(dirname(p), { recursive: true });
+  const name = `${process.pid}-${Math.random().toString(36).slice(2)}`;
+  const mine = join(p, name);
+  // Only an empty lock goes: one that another holder took meanwhile holds its name.
+  const release = () => { try { unlinkSync(mine); rmdirSync(p); } catch {} };
   for (let attempt = 0; attempt < 40; attempt++) {
     try { mkdirSync(p); }
     catch (e) {
       if (e.code !== "EEXIST") return null;
-      try { if (Date.now() - statSync(p).mtimeMs >= 5000) { rmdirSync(p); continue; } } catch { continue; }
+      try {
+        const held = readdirSync(p);
+        if (past(statSync(p).mtimeMs, 5000)) { for (const n of held) unlinkSync(join(p, n)); rmdirSync(p); continue; }
+      } catch { continue; }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
       continue;
     }
-    try { return { out: fn() }; } finally { try { rmdirSync(p); } catch {} }
+    // Taken for abandoned before its name was in it, the lock can be gone, or another's: then try again.
+    try { writeFileSync(mine, ""); if (readdirSync(p).length > 1) { release(); continue; } } catch { continue; }
+    try { return { out: fn() }; } finally { release(); }
   }
   return null;
 }

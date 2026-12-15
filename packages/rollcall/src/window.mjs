@@ -104,7 +104,7 @@ export const markBack = (h) => store.writeHomeFile(h, "back", { at: Date.now() }
 /** Records that supervisor `h` starts now, until its Claude Code quits: for BACK_START_MS no one else starts it. */
 const markStarting = (h) => store.writeHomeFile(h, "starting", { at: Date.now() });
 /** Whether a start of `h` is under way: its window runs its shell before Claude Code, so it looks dead and is not. */
-export const isStarting = (h, now = Date.now()) => now - (store.readHomeFile(h, "starting")?.at ?? 0) < BACK_START_MS;
+export const isStarting = (h) => !store.past(store.readHomeFile(h, "starting")?.at ?? 0, BACK_START_MS);
 
 /**
  * Takes supervisor `h` out of parking, under its home's lock, so its watcher (watch.mjs), which brings it
@@ -181,10 +181,12 @@ export function startWindow(h, back, opts = {}) {
 const BACK_START_MS = 20_000;
 
 /**
- * The one way supervisor `h` starts, under its home's lock, so there are never two: refused while its window runs, a
+ * How supervisor `h` starts (falcon, the watcher), under its home's lock, so there are never two: refused while its window runs, a
  * live session holds it, or another start is under way (starting.json, which a starter that crashed leaves behind
  * for BACK_START_MS only). `how(parked)` says what starts, { back, prompt }, or null to call it off. Returns
- * { ok, err, alive ("window", "session" or "starting" when refused) }.
+ * { ok, err, alive ("window", "session" or "starting" when refused) }. Two ways in replace what its window runs, and
+ * so start nothing beside it: a running supervisor handing over (watch.mjs handOver, under the same lock) and Enter in
+ * its parked tab (`rollcall back`, after unparkHome marks the start).
  */
 export function startOnce(h, how) {
   const r = store.withHomeLock(h, () => {
