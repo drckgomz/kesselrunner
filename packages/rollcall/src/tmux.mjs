@@ -151,6 +151,9 @@ export function windowOf(h, task) {
   return w ? { id: w.id, pane: w.pane, cmd: w.cmd, alive: w.dead !== "1" && !!w.cmd && !SHELLS.test(w.cmd), dead: w.dead === "1" } : null;
 }
 
+/** The name of each window in a home's tmux session, one that two share twice. */
+export const windowNames = (h) => (listing(h) ?? []).map((w) => w.name);
+
 /** Every window in a home's tmux session, by name. */
 export const windows = (h) => new Map((listing(h) ?? []).map((w) => [w.name, w.id]));
 

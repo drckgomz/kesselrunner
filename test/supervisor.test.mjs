@@ -3029,7 +3029,7 @@ test("watchdog: past 8 windows no worker starts, the owner hears once, nothing i
 
   // The start itself notices: no watcher has looked since.
   const r = w.start(["t3"]);
-  assert.equal(r.code, 1, r.stdout);
+  assert.equal(r.code, 6, r.stdout);
   assert.match(r.stderr, /launches are frozen: it has 9 windows open \(the limit is 8\).*rollcall unfreeze alpha/);
   look(w);
   look(w);
@@ -3040,7 +3040,7 @@ test("watchdog: past 8 windows no worker starts, the owner hears once, nothing i
   assert.ok(w.claude.runs().every((x) => running(x.pid)), "and ends no worker");
 
   for (const n of ["a", "b", "c"]) w.tmux("kill-window", "-t", `=sv-alpha:=${n}`);
-  assert.equal(w.start(["t3"]).code, 1, "fewer windows alone do not end it: the owner does");
+  assert.equal(w.start(["t3"]).code, 6, "fewer windows alone do not end it: the owner does");
   assert.equal(w.sup.cli(["unfreeze", "alpha"], { env: { ROLLCALL_TASK: "alpha:t1" } }).code, 1, "nor does a worker");
   assert.equal(w.sup.cli(["unfreeze", "alpha"]).code, 0);
   assert.equal(w.start(["t3"]).code, 0);
@@ -3057,8 +3057,7 @@ test("watchdog: two windows on one task freeze its supervisor's launches, and wh
   assert.equal(windowCount(w), 2);
 
   // The worker dies: the resume rollcall owes it stays queued, and is not spent.
-  w.tmux("kill-window", "-t", "=sv-alpha:=t1");
-  w.tmux("kill-window", "-t", "=sv-alpha:=t1");
+  w.tmux("kill-session", "-t", "=sv-alpha");
   const run = watcher(w);
   t.after(() => run.proc.kill());
   await until(() => kinds(w).includes("exited"), { timeout: 5000 });

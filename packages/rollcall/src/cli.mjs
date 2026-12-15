@@ -63,6 +63,8 @@ ${RESULTS_USAGE}
   rollcall remind "<text>" --in <30m|2h|1d>   a line for the owner later, for a step only they can take; bare: what is set
   rollcall blockers [clear <kind>]       what stops work on this Mac or account now (usage, billing, disk, power,
                                          memory), told to the owner once; clear: it is fixed, so what waits goes on
+  rollcall unfreeze <supervisor>         its workers may start again: rollcall froze them when it had over 8 windows
+                                         or two workers on one task. The owner's own: refused inside a worker
   rollcall away [on | off | status]      away mode, for the whole Mac: while on, a worker's permission prompt is
                                          held (refused with a note, so it carries on) and its questions wait on its
                                          task; off lists what was held and what got done. The owner's own: refused
@@ -128,6 +130,7 @@ export async function main(argv) {
       case "gc": return await gc(rest);
       case "clean": return await clean(rest);
       case "blockers": return blockers(rest);
+      case "unfreeze": return unfreeze(rest);
       case "away": return away(rest);
       case "remind": return remind(rest);
       case "_pick-pictures": return await pickPictures(rest);
@@ -784,6 +787,20 @@ function remind(args) {
   if (!store.withHomeLock(h, () => store.writeHomeFile(h, "reminders", [...reminders(h), { at, text: store.clip(text, 300) }]))) fail("the supervisor's files are busy; try again");
   ensureWatcher(h);
   say(`rollcall: the owner hears this ${new Date(at).toLocaleString()}: ${store.clip(text, 120)}`);
+  return 0;
+}
+
+/** `rollcall unfreeze <supervisor>`: the owner ends the watchdog's freeze (supervisor.mjs checkLaunches). */
+function unfreeze(args) {
+  const [h] = args;
+  if (!h || args.length > 1) return usageError("usage: rollcall unfreeze <supervisor>");
+  if (taskEnv()) fail("the freeze is the owner's to end: a worker does not");
+  if (!store.listHomes().includes(h)) fail(`no supervisor named ${h}`);
+  const was = store.withHomeLock(h, () => { const x = store.readHomeFile(h, "frozen"); store.writeHomeFile(h, "frozen", null); return x; });
+  if (!was) fail("its files are busy: try again");
+  ensureWatcher(h);
+  store.pokeWatcher(h);
+  say(was.out ? `rollcall: ${h}'s launches go on. If the cause is still there, they freeze again: ${was.out.why}` : `rollcall: ${h}'s launches are not frozen`);
   return 0;
 }
 
