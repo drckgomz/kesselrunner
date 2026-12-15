@@ -2910,3 +2910,92 @@ test("one supervisor per name: falcon resume from several terminals at once star
   assert.deepEqual(w.windows("falcon"), ["falcon"]);
   assert.equal(w.claude.runs().length, 2, "the first start, and one more");
 });
+
+// ---------------------------------------------------------------- one worker per task
+
+/** Runs start.mjs with each of `argvs` at once; resolves to their exit codes. */
+const startAll = (w, argvs) => Promise.all(argvs.map((argv) => new Promise((res) => {
+  const p = spawn(process.execPath, [START, ...argv], { cwd: w.sup.cwd, stdio: "ignore", env: { ...w.sup.env, ROLLCALL_SESSION: w.sup.id } });
+  p.on("exit", res);
+})));
+const taskWindows = (w) => w.tmux("list-windows", "-t", "=sv-alpha", "-F", "#{window_name}").split("\n").filter((n) => n === "t1");
+/** Puts a worker that died with no goodbye behind task t1, its window back at a shell. */
+async function deadWorker(t) {
+  const w = world(t);
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.prompts().length === 1);
+  process.kill(w.claude.runs()[0].pid, "SIGKILL");
+  await until(() => w.task().worker && !w.task().worker.alive, { timeout: 5000 });
+  return w;
+}
+
+test("one worker per task: several starts at once start it once, in one window", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  const codes = await startAll(w, [["t1"], ["t1"], ["t1"], ["t1"]]);
+  await sleep(500);
+  assert.equal(w.claude.runs().length, 1);
+  assert.deepEqual(codes.sort(), [0, 1, 1, 1], "the others are refused");
+  assert.deepEqual(taskWindows(w), ["t1"]);
+  assert.equal(w.task().sessions.length, 1);
+});
+
+test("one worker per task: a resume and a fresh start at once leave one worker, and several resumes run its session once", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  w.tmux("kill-window", "-t", "=sv-alpha:=t1");
+  const codes = await startAll(w, [["t1", "--resume", "a"], ["t1", "--resume", "b"], ["t1", "--resume", "c"]]);
+  await sleep(500);
+  assert.deepEqual(codes.sort(), [0, 1, 1]);
+  assert.equal(w.claude.runs().length, 2, "its first start, and one more");
+  assert.deepEqual(taskWindows(w), ["t1"]);
+
+  process.kill(w.claude.runs()[1].pid, "SIGKILL");
+  w.tmux("kill-window", "-t", "=sv-alpha:=t1");
+  await startAll(w, [["t1", "--resume", "a"], ["t1", "--fresh", "b"]]);
+  await sleep(500);
+  const alive = w.claude.runs().filter((r) => { try { process.kill(r.pid, 0); return true; } catch { return false; } });
+  assert.equal(alive.length, 1);
+  assert.deepEqual(taskWindows(w), ["t1"]);
+  assert.ok(alive[0].argv.includes(w.task().sessions.at(-1).id), "the one that runs is the one on the record");
+});
+
+test("one worker per task: a worker tmux was too slow to list is neither restarted nor joined by a second", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.prompts().length === 1);
+  // tmux as a loaded machine has it: the launcher's first listings time out, later ones get through.
+  const real = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
+  const slow = join(w.sb.root, "slow-bin");
+  const left = join(slow, "left");
+  write(join(slow, "tmux"), `#!/bin/sh
+if [ "$3" = list-windows ] && ps -o args= -p $PPID | grep -q start.mjs; then
+  n=$(cat ${left}); [ "$n" -gt 0 ] && { echo $((n - 1)) > ${left}; exit 1; }
+fi
+exec ${real} "$@"
+`);
+  chmodSync(join(slow, "tmux"), 0o755);
+  const env = { ...w.sup.env, ROLLCALL_SESSION: w.sup.id, PATH: `${slow}:${w.sup.env.PATH ?? process.env.PATH}` };
+  for (const n of [1, 2]) {
+    write(left, String(n));
+    const r = spawnSync(process.execPath, [START, "t1", "--resume", "it looked gone"], { cwd: w.sup.cwd, encoding: "utf8", env });
+    assert.equal(r.status, 1, `${n} slow: ${r.stdout}`);
+    assert.equal(readFileSync(left, "utf8").trim(), "0");
+    await sleep(300);
+    assert.equal(w.claude.runs().length, 1);
+    process.kill(w.claude.runs()[0].pid, 0); // still the same process
+  }
+});
+
+test("one worker per task: a session that still runs outside its window is not resumed beside itself", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  // The worker's own session, as its SessionStart hook records it, in a process no window shows.
+  const left = w.sb.session(w.wt, { id: w.task().sessions[0].id });
+  left.start();
+  w.tmux("kill-window", "-t", "=sv-alpha:=t1");
+  const r = w.start(["t1", "--resume", "its window is gone"]);
+  assert.equal(r.code, 1, r.stdout);
+  assert.match(r.stderr, /still runs/);
+  assert.equal(w.claude.runs().length, 1);
+  await left.crash();
+  assert.equal(w.start(["t1", "--resume", "now it is gone"]).code, 0, "a crash leaves nothing that blocks the next start");
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+});
