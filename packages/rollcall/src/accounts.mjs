@@ -42,9 +42,12 @@ export const isPinned = (name) => !!pins()[accountName(name) ?? DEFAULT];
 export function pinAccount(name, bin = "claude") {
   const l = loginOf(name, bin);
   if (!l?.loggedIn || !l.orgId) return false;
-  mkdirSync(store.home(), { recursive: true });
-  writeFileSync(PINS(), JSON.stringify({ ...pins(), [accountName(name)]: l.orgId }));
+  pin(name, l.orgId);
   return true;
+}
+function pin(name, orgId) {
+  mkdirSync(store.home(), { recursive: true });
+  writeFileSync(PINS(), JSON.stringify({ ...pins(), [accountName(name)]: orgId }));
 }
 
 /**
@@ -55,11 +58,11 @@ export function pinAccount(name, bin = "claude") {
 export function accountGate(name, bin = "claude") {
   const role = accountName(name) ?? DEFAULT;
   const l = loginOf(role, bin);
-  // A probe that says nothing (no such command, no JSON) is no evidence: only a login that says it is out refuses a start.
-  if (!l) return { ok: true };
-  if (!l.loggedIn) return { ok: false, err: `the ${role} account is not logged in (the owner logs in; rollcall never does)` };
   const pinned = pins()[role];
-  if (!pinned) pinAccount(role, bin);
+  // A probe that says nothing proves no identity: a pinned role and the spare refuse; an unpinned main (the default, nothing to compare) goes on.
+  if (!l?.orgId && l?.loggedIn !== false) return pinned || role !== DEFAULT ? { ok: false, err: `the ${role} account's login could not be read (claude auth status gave nothing usable); no worker starts on it until it can` } : { ok: true };
+  if (!l.loggedIn) return { ok: false, err: `the ${role} account is not logged in (the owner logs in; rollcall never does)` };
+  if (!pinned) pin(role, l.orgId); // the very login just checked
   else if (pinned !== l.orgId) return { ok: false, err: `the ${role} account's login belongs to another account than the one rollcall pinned for it; no worker starts on it or on another until the owner checks, then runs: rollcall account pin ${role}` };
   return { ok: true };
 }

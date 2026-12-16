@@ -921,7 +921,8 @@ function moveAccount(t0, name, ctx) {
   if (holderOf(t0.home)) mayWrite(t0, ctx.whoAmI(), ctx);
   const t = update(t0, ctx, (x) => {
     if (to === DEFAULT_ACCOUNT) delete x.account; else x.account = to;
-    if (isUsage(x.wait?.on)) x.wait = null;
+    // Only the Claude plan being left: a Codex task's wait (or another plan's) is not this move's to clear.
+    if (isUsage(x.wait?.on) && x.wait.on === (accountOf(t0) === DEFAULT_ACCOUNT ? "usage" : `usage-claude-${accountOf(t0)}`)) x.wait = null;
     x.notes.push({ at: Date.now(), by: "rollcall", text: `moved to ${title}: its Claude workers run there from now on` });
   });
   if (!t.sessions.length || !isOpen(t) || harnessOf(t) !== "claude") { ctx.say(`${t.id} runs on ${title} from now on${t.sessions.length ? "" : ": its first worker starts there"}.`); return 0; }
