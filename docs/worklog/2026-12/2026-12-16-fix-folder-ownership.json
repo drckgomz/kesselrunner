@@ -1,1 +1,1 @@
-{"date":"2026-12-16","project":"kesselrunner","summary":"A task can declare its folders (task new/set --folders); rollcall refuses folders, and a claim --scope, that overlap another open task's.","pr":0,"why":"Parallel tasks in one repo kept editing the same folders."}
+{"date":"2026-12-16","project":"kesselrunner","summary":"A task can declare its folders (task new/set --folders); rollcall refuses folders, and a claim --scope, that overlap another open task's.","pr":9,"why":"Parallel tasks in one repo kept editing the same folders."}
