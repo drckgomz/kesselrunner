@@ -36,6 +36,8 @@ function loginOf(name, bin) {
 
 const PINS = () => join(store.home(), "accounts.json");
 const pins = () => { try { return JSON.parse(readFileSync(PINS(), "utf8")) ?? {}; } catch { return {}; } };
+/** Whether `name` has a pinned login. */
+export const isPinned = (name) => !!pins()[accountName(name) ?? DEFAULT];
 /** Pins the login now behind `name` as its own (the first start does, `rollcall account pin` after a change you meant). */
 export function pinAccount(name, bin = "claude") {
   const l = loginOf(name, bin);
@@ -46,14 +48,16 @@ export function pinAccount(name, bin = "claude") {
 }
 
 /**
- * Whether a worker may start on the account: it is logged in, and is the login rollcall pinned for that role (the first
+ * Whether a worker may start on the account: it is not logged out, and is the login rollcall pinned for that role (the first
  * start pins what it finds). { ok, err }. A refusal names no identity (the message goes to notices) and never picks
  * another account: the owner decides.
  */
 export function accountGate(name, bin = "claude") {
   const role = accountName(name) ?? DEFAULT;
   const l = loginOf(role, bin);
-  if (!l?.loggedIn) return { ok: false, err: `the ${role} account is not logged in (the owner logs in; rollcall never does)` };
+  // A probe that says nothing (no such command, no JSON) is no evidence: only a login that says it is out refuses a start.
+  if (!l) return { ok: true };
+  if (!l.loggedIn) return { ok: false, err: `the ${role} account is not logged in (the owner logs in; rollcall never does)` };
   const pinned = pins()[role];
   if (!pinned) pinAccount(role, bin);
   else if (pinned !== l.orgId) return { ok: false, err: `the ${role} account's login belongs to another account than the one rollcall pinned for it; no worker starts on it or on another until the owner checks, then runs: rollcall account pin ${role}` };
