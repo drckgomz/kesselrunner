@@ -274,7 +274,8 @@ export function workerDir(h, id) {
 /**
  * Runs `fn` under the lock every start of one task's worker takes: its result as { out }, or null while another start
  * runs. It names its holder's process, so it lasts as long as that start does (one can take minutes, and WSL's clock
- * steps, so an age proves nothing) and a crashed holder's is free at once. Not reentrant.
+ * steps, so an age proves nothing) and a crashed holder's is free at once. A holder that hangs keeps it for as long as
+ * its process lives. Not reentrant.
  */
 export function withWorkerLock(h, id, fn) {
   const dir = workerDir(h, id);

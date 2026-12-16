@@ -393,7 +393,8 @@ export function tick(h, now = Date.now()) {
         // of rollcall's in their place (a guard that waits on the owner's word skips a line of rollcall's).
         const said = (t.words ?? []).filter((x) => x.via === "supervisor" && x.at >= Math.max(w.since ?? 0, w.up ?? 0));
         const n = t.notes.findLast((x) => x.at >= (w.since ?? 0))?.text;
-        if (said.length) {
+        // What waits on its queue (a start refused while its old process still exits) brings it back: pump.
+        if (waiting(h, t.id).length) { /* pump */ } else if (said.length) {
           // A fresh start already queued carries them in its brief.
           if (now - said.at(-1).at >= wordsGraceMs() && !t.fresh?.queued) unpark(t, said.map((x) => x.text).join("\n\n"), w, { kind: "words" });
         } else unpark(t, `[rollcall] You were parked (stopped while idle, to free memory), and task ${t.id} is being worked again${n ? `: ${store.clip(store.oneLine(n), 300)}` : ""}. Carry on; \`rollcall task show ${t.id}\` has the record.`, w);
@@ -588,7 +589,8 @@ function waitOver(t, wait) {
 
 /**
  * Task `t`'s wait is over: its worker comes back. One still running hears it, except at a usage limit, where a
- * dialog can sit in front of its prompt: there it restarts on its conversation, which reaches it whatever is on screen.
+ * dialog can sit in front of its prompt: there it parks, and what waits for it brings its conversation back (pump), so
+ * it reaches it whatever is on screen and the watcher never waits for it to exit.
  */
 function endWait(t, now) {
   const { wait } = t;
@@ -596,8 +598,11 @@ function endWait(t, now) {
   const w = workerState(t, now);
   if (!w || w.stopped) return;
   const text = waitOver(t, wait);
-  if (!w.alive || trouble.isUsage(wait.on)) unpark(t, text, w);
-  else enqueue(t, "notice", text);
+  if (!w.alive) {
+    const r = unpark(t, text, w);
+    if (r.ok && !r.already) return;
+  } else if (trouble.isUsage(wait.on)) park(t, w, now);
+  enqueue(t, "notice", text);
 }
 
 /** Runs the check task `t` named, apart from the watcher, and ends its wait when it passes. */
@@ -1264,7 +1269,7 @@ function closeAnsweredPicker(h, s, now) {
 /**
  * One look at each worker's delivery: a dialog closed with no hook comes down, prompts the transcript now settles go on
  * the record, and what is due is typed. Words that ran out of tries reach the owner once. Returns true while something
- * waits on a running worker, or on its transcript: the watcher looks again soon.
+ * waits on a running worker, on a parked one to come back, or on its transcript: the watcher looks again soon.
  */
 function typeWaiting(h, now) {
   let names = [];
@@ -1285,7 +1290,8 @@ function typeWaiting(h, now) {
       if (x.gone) told(h, t, `${label(t)}: rollcall stopped typing ${what} into its worker: they went in several times with no sign they arrived. ${where}. Look in ${nameOf(t.id)}'s tab.`, { sound: true });
       else told(h, t, `${label(t)}: ${what} did not reach its worker after three tries. ${where}, and rollcall tries again once the worker moves. Look in ${nameOf(t.id)}'s tab.`, { sound: true });
     }
-    if ((waiting(h, id).length && workerState(t, now)?.alive) || typedWaiting(h, id).length) soon = true;
+    const w = workerState(t, now);
+    if ((waiting(h, id).length && (w?.alive || (w?.parked && isOpen(t) && !store.readHomeFile(h, "frozen")))) || typedWaiting(h, id).length) soon = true;
   }
   return soon;
 }
