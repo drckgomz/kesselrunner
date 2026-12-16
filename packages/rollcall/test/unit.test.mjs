@@ -2,6 +2,7 @@
 // the event cursor (partial lines, pruning), status output, new supervisors' names, what a worker's open
 // prompt asks, who wrote a prompt, what a worker's status log says, process identity.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,7 @@ import { branch, locate, normalizeRemote, repoKey } from "../src/git.mjs";
 import { globToRegExp, matchScope } from "../src/glob.mjs";
 import { pidAlive, sameProcess, startOf } from "../src/proc.mjs";
 import { isAlive, isHolding } from "../src/session.mjs";
-import { HOME_NAME, appendStatus, homeDir, withHomeLock } from "../src/store.mjs";
+import { HOME_NAME, appendStatus, homeDir, withHomeLock, withWorkerLock, workerDir } from "../src/store.mjs";
 import { CHARACTERS, SHIPS, idOf, nameOf, pickName, running, taskOfQuestion, unpark } from "../src/supervisor.mjs";
 import { draftIn, watching } from "../src/tmux.mjs";
 import { git, sandbox } from "./helpers.mjs";
@@ -377,6 +378,7 @@ test("running: one fold of a worker's status log", () => {
     [log("launch", "session", "idle", "exit"), { turn: "idle", last: "exit", launch: 1, started: true, up: 2, held: null }, "an exit leaves the last turn, and is the last thing"],
     [log("launch", "session", "idle", "parked", "exit"), { turn: "idle", last: "exit", launch: 1, started: true, up: 2, held: "parked" }, "parked stays through its exit"],
     [log("launch", "session", "idle", "parked", "exit", "session"), { turn: "idle", last: "exit", launch: 1, started: true, up: 6, held: null }, "Enter in its tab brought it back"],
+    [log("launch", "session", "idle", "parked", "enter"), { turn: "idle", last: "enter", launch: 1, started: false, up: 2, held: "parked" }, "Enter in its tab: on its way up, with no turn to follow"],
     [log("launch", "session", "idle", "stopped", "launch"), { turn: "launch", last: "launch", launch: 5, started: false, up: 5, held: null }, "a launch ends a stop"],
     [log("launch", "session", "stopped"), { turn: "launch", last: "launch", launch: 1, started: true, up: 2, held: "stopped" }, "stopped on purpose"],
     [log("launch", "session", "busy", "dialog", "delivered", "dialog-gone"), { turn: "busy", last: "busy", launch: 1, started: true, up: 2, held: null }, "other events change nothing"],
@@ -471,4 +473,20 @@ test("a home's lock: one taken over as abandoned is the new holder's to release,
   mkdirSync(lock);
   aged(3600_000);
   assert.deepEqual(withHomeLock("alpha", () => 1), { out: 1 });
+});
+
+test("a worker's start lock lasts as long as its holder, however slow or stepped the clock, and a crashed holder's is free at once", async (t) => {
+  const sb = sandbox(t);
+  const before = process.env.ROLLCALL_HOME;
+  process.env.ROLLCALL_HOME = sb.home;
+  t.after(() => { if (before === undefined) delete process.env.ROLLCALL_HOME; else process.env.ROLLCALL_HOME = before; });
+  const dir = workerDir("alpha", "t1");
+  const aMinuteOn = () => { for (const n of readdirSync(dir)) utimesSync(join(dir, n), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000)); };
+  const r = withWorkerLock("alpha", "t1", () => { aMinuteOn(); return withWorkerLock("alpha", "t1", () => "a second start"); });
+  assert.deepEqual(r, { out: null });
+
+  const store = new URL("../src/store.mjs", import.meta.url).href;
+  const crash = spawnSync(process.execPath, ["--input-type=module", "-e", `const s = await import(${JSON.stringify(store)}); s.withWorkerLock("alpha", "t1", () => process.kill(process.pid, "SIGKILL"));`], { env: { ...process.env, ROLLCALL_HOME: sb.home } });
+  assert.equal(crash.signal, "SIGKILL");
+  assert.deepEqual(withWorkerLock("alpha", "t1", () => "started"), { out: "started" });
 });
