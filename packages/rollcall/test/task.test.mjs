@@ -443,8 +443,6 @@ test("decisions left to the owner outlive their task: listed until answered, the
 test("each home's decisions become one list, once, oldest first; a likely duplicate and a task long finished are flagged", (t) => {
   const sb = sandbox(t);
   const sup = sb.session(sb.root);
-  sup.start();
-  sup.cli(["supervise", "alpha"]);
   const homes = join(sb.home, "_supervisors");
   const item = (n, text, at, from = null) => ({ n, text, where: null, from, at });
   write(join(homes, "alpha/decisions.json"), JSON.stringify({ seq: 9, items: [item(9, "newest of all", 3000)] }));
@@ -453,6 +451,9 @@ test("each home's decisions become one list, once, oldest first; a likely duplic
     item(43, "Set RAILWAY_DRAINING_SECONDS to about 30 on Railway staging and production when the restart fix is built", 1000, "t40"),
     item(44, "Before the restart build: set RAILWAY_DRAINING_SECONDS to about 30 on Railway staging and production", 2000),
   ] }));
+  // Seeded before the session starts: a stray .git above the sandbox (/tmp's) makes that start gather the lists.
+  sup.start();
+  sup.cli(["supervise", "alpha"]);
   const listed = sup.cli(["task", "decisions"]).stdout;
   assert.match(listed, /d1  Set RAILWAY_DRAINING_SECONDS .* \(tantive's from [\w-]+, .*; [\w-]+ finished long ago: check it still stands\)/);
   assert.match(listed, /d2  Before the restart build: .* \(tantive, .*; reads like d1\)/);
@@ -468,11 +469,12 @@ test("each home's decisions become one list, once, oldest first; a likely duplic
 test("the first write to the decisions list, and the first prune of a dead home, each move what the homes hold", (t) => {
   const sb = sandbox(t);
   const sup = sb.session(sb.root);
-  sup.start();
-  sup.cli(["supervise", "alpha"]);
   const homes = join(sb.home, "_supervisors");
   const old = (h, text) => write(join(homes, h, "decisions.json"), JSON.stringify({ seq: 1, items: [{ n: 1, text, where: null, from: null, at: 1000 }] }));
   old("alpha", "from before the move");
+  // Seeded before the session starts: a stray .git above the sandbox (/tmp's) makes that start gather the lists.
+  sup.start();
+  sup.cli(["supervise", "alpha"]);
   assert.equal(sup.cli(["task", "decisions", "add", "a new one"]).code, 0);
   assert.deepEqual(json(sup.cli(["task", "list", "--json"])).decisions.map((d) => [d.n, d.text]), [[1, "from before the move"], [2, "a new one"]]);
 
