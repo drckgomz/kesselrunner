@@ -187,13 +187,16 @@ export function ensureWatcher(h) {
 /**
  * What a worker's status log says about it, folded in one place: the hooks and rollcall only ever add events, and
  * this alone reads them. { turn (the last busy, idle or launch event), last (the same, or its exit), launch (the
- * last launch event), started (a session came up or took a turn since it), up (when its Claude Code last started), held ("parked" or
+ * last launch event), boot (the last start: a launch, or Enter in a parked tab), started (a session came up or took a
+ * turn since it), up (when its Claude Code last started), held ("parked" or
  * "stopped" when rollcall stopped it and nothing started it since) }. Other events change nothing here.
  */
 export function running(log) {
-  const r = { turn: null, last: null, launch: null, started: true, up: 0, held: null };
+  const r = { turn: null, last: null, launch: null, boot: null, started: true, up: 0, held: null };
   for (const e of log) {
-    if (e.ev === "launch") Object.assign(r, { turn: e, last: e, launch: e, started: false, up: e.at, held: null });
+    if (e.ev === "launch") Object.assign(r, { turn: e, last: e, launch: e, boot: e, started: false, up: e.at, held: null });
+    // No turn follows Enter in a parked tab, so the last one stands; it stays parked until its session is up.
+    else if (e.ev === "enter") Object.assign(r, { last: e, boot: e, started: false });
     else if (e.ev === "session") Object.assign(r, { started: true, up: e.at, held: null });
     // A turn comes from the session's own hooks: it is up, though its start left no record (that hook can fail).
     else if (e.ev === "busy" || e.ev === "idle") Object.assign(r, { turn: e, last: e, started: true });
@@ -247,7 +250,7 @@ export function workerState(t, now = Date.now()) {
     // The mode, model and effort it was launched with, so a parked or stopped worker comes back on the same ones.
     mode: r.launch?.mode ?? null, model: r.launch?.model ?? null, effort: r.launch?.effort ?? null,
     // When its Claude Code last started (a resume by Enter in a parked tab ends no turn, so `since` stays old).
-    up: r.up, launchedAt: r.launch?.at ?? null, started: r.started,
+    up: r.up, launchedAt: r.boot?.at ?? null, started: r.started,
   };
 }
 
@@ -262,8 +265,8 @@ export const bootMs = () => msEnv("ROLLCALL_BOOT_MS", 3 * 60_000);
  * under it and words for a starting worker launched it a second time; it counts as running until bootMs() passes.
  */
 function isBooting(w, r) {
-  if (!w || w.alive || w.dead || !r.launch || r.started || r.last !== r.launch) return false;
-  return !store.past(r.launch.at, bootMs());
+  if (!w || w.alive || w.dead || !r.boot || r.started || r.last !== r.boot) return false;
+  return !store.past(r.boot.at, bootMs());
 }
 
 // ---------------------------------------------------------------- a finished task's window
@@ -434,38 +437,51 @@ export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BI
  * gets it back first. `model` and `effort` go on its command line where its harness takes them (else the harness's
  * own choice). Records the session, and its harness, on the task.
  *
- * The one way a worker starts (but for Enter in its parked tab, which runs its launch script in that same window),
- * under its task's lock, so a task never has two: refused while its worker runs (one it
- * is to `replace` is ended first), while its session runs in a process no window shows, and when something launched
- * it after `since` (the launch the caller looked at). Returns { ok, session, err, already (refused for one of those) }.
+ * The one way a worker starts (but for Enter in its parked tab: relaunchFiles), under its task's lock, so a task never
+ * has two: refused while its worker runs (one it is to `replace` is ended first), while its session runs in a process
+ * no window shows, and when something started it after `since` (the start the caller looked at). `wait` gives a worker
+ * on its way out time to exit; the watcher never waits, it tries again. Returns { ok, session, err, already (something
+ * else started it), held (its session still runs outside its window) }.
  */
-export function launch(t0, { replace = false, since = null, ...how }) {
+export function launch(t0, { replace = false, since = null, wait = false, ...how }) {
   const r = store.withWorkerLock(t0.home, t0.id, () => {
     const t = store.readTask(t0.home, t0.id) ?? t0; // the caller's may be from before another start
-    const err = occupied(t, { replace, since, pick: how.session });
-    return err ? { ok: false, already: true, err } : openWindow(t, { ...how, keep: !replace });
+    const no = occupied(t, { replace, since, wait, pick: how.session });
+    return no ? { ok: false, ...no } : openWindow(t, { ...how, keep: !replace });
   });
   return r?.out ?? { ok: false, already: true, err: "another start of its worker is under way" };
 }
 
-const launchedSince = (t, at) => at != null && (running(store.readStatus(t.home, t.id)).launch?.at ?? 0) > at;
-// How long a worker that was just stopped gets to exit: it runs its SessionEnd hooks first.
-const EXIT_MS = 2_000;
+const launchedSince = (t, at) => at != null && (running(store.readStatus(t.home, t.id)).boot?.at ?? 0) > at;
+// How long a worker that was just stopped gets to exit: it runs its SessionEnd hooks first, and those can be slow.
+const exitMs = () => msEnv("ROLLCALL_EXIT_MS", 15_000);
+const gone = (g) => {
+  for (let ms = 0; ms < exitMs() && sameProcess(g.pid, g.pidStart); ms += 100) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  return !sameProcess(g.pid, g.pidStart);
+};
 
-/** Why task `t`'s worker cannot start now, or null. One to `replace` is ended here, so its conversation never has two processes. */
-function occupied(t, { replace, since, pick }) {
-  if (launchedSince(t, since)) return "something else started it just now";
+/**
+ * Why task `t`'s worker cannot start now ({ err, and already or held, as launch says }), or null. One to `replace` is
+ * ended here, once nothing else refuses: from then on the start goes ahead, so a task is not left with no worker.
+ */
+function occupied(t, { replace, since, wait, pick }) {
+  if (launchedSince(t, since)) return { already: true, err: "something else started it just now" };
   tmux.forget(t.home);
-  if (workerState(t)?.alive) {
-    if (!replace) return "its worker is running already";
-    tmux.runInWindow(t.home, t.id, t.worktree, ["/bin/sh"]); // ends it, and keeps the window for terminals that show it
-  }
+  const alive = !!workerState(t)?.alive;
+  if (alive && !replace) return { already: true, err: "its worker is running already" };
   // A v2 worker is a background session, which openWindow() stops.
   const ids = t.sessions.filter((s, i) => s.tmux && (i === t.sessions.length - 1 || s.id === pick)).flatMap((s) => [s.id, s.thread]);
-  const left = () => ids.map(currentSession).find(isHolding);
-  for (let ms = 0; ms < EXIT_MS && left(); ms += 100) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-  const g = left();
-  return g ? `its session ${short(g.id)} still runs outside its window (process ${g.pid})` : null;
+  const pane = alive ? tmux.windowOf(t.home, t.id)?.pid : null;
+  const inPane = (g) => g.pid === pane || (g.ancestors ?? []).includes(pane);
+  const left = ids.map(currentSession).filter(isHolding);
+  const out = left.find((g) => !inPane(g));
+  // With its window idle, that may be the worker that just left it, still in its exit hooks.
+  if (out && !(wait && !alive && gone(out))) return { held: true, err: `its session ${short(out.id)} still runs outside its window (process ${out.pid})` };
+  if (alive) {
+    tmux.runInWindow(t.home, t.id, t.worktree, ["/bin/sh"]); // ends it, and keeps the window for terminals that show it
+    if (wait) left.forEach(gone);
+  }
+  return null;
 }
 
 /** Opens the worker's window on its harness, for launch. */
@@ -591,20 +607,26 @@ export function park(t, w, now = Date.now()) {
  * `rollcall worker-launch <home> <task>`: a parked worker's tab runs it on Enter, just before it sources the launch
  * script. It writes the worker's launch files again for the same conversation, mode, model and effort, so the
  * worker starts the way the rollcall installed now starts one. Returns whether it wrote them; where it cannot, the
- * files from the park stand.
+ * files from the park stand. It is a start like launch's: under the task's lock, and on record, so nothing else starts
+ * the worker meanwhile. (While another start holds the lock, that one is about to replace this pane.)
  */
 export function relaunchFiles(h, id) {
-  const t = store.readTask(h, id);
-  const w = t ? workerState(t) : null;
-  if (!w || w.legacy) return false;
-  workerAdapter(t).writeLaunch(t, { resume: true, mode: w.mode, model: w.model, effort: w.effort });
-  return true;
+  return store.withWorkerLock(h, id, () => {
+    const t = store.readTask(h, id);
+    const w = t ? workerState(t) : null;
+    if (!w || w.legacy) return false;
+    const g = currentSession(w.session);
+    if (isHolding(g)) gone(g); // parked just now, and still in its exit hooks
+    workerAdapter(t).writeLaunch(t, { resume: true, mode: w.mode, model: w.model, effort: w.effort });
+    store.appendStatus(h, id, { ev: "enter", session: w.session });
+    return true;
+  })?.out ?? false;
 }
 
 /**
  * Brings a parked worker back in its window with `prompt` (null: none, it waits for words), of `kind` ("notice" or
  * the owner's "words"). When a fresh start is due (freshDue) a fresh worker takes `prompt` instead. Returns { ok,
- * err, fresh }.
+ * err, fresh, already, held } (launch's, but for `already`, which is ok: it is starting, without `prompt`).
  */
 export function unpark(t, prompt, w = workerState(t), { kind = "notice", mode = null } = {}) {
   // The watcher and the owner's words can both find the worker parked in the same moment (the words reopen the task,
@@ -614,8 +636,7 @@ export function unpark(t, prompt, w = workerState(t), { kind = "notice", mode = 
   if (launchedSince(t, w?.launchedAt)) return { ok: true, already: true };
   const why = freshDue(t, w);
   if (why) return goFresh(t, w, why, prompt, kind);
-  // A caller that saw it running means to restart it (endWait, at a usage limit).
-  const r = launch(t, { prompt, resume: true, replace: !!w?.alive, since: w?.launchedAt, mode: mode ?? w?.mode ?? null, model: w?.model, effort: w?.effort });
+  const r = launch(t, { prompt, resume: true, since: w?.launchedAt, mode: mode ?? w?.mode ?? null, model: w?.model, effort: w?.effort });
   return r.already ? { ok: true, already: true } : r;
 }
 
@@ -704,7 +725,7 @@ function goFresh(t, w, why, prompt, kind) {
 /**
  * A fresh start that did not happen (start.mjs failed, or the old worker came back first, by Enter in its tab): no
  * fresh start for that worker any more, and what waited for the fresh one goes to it, resumed when it is not running.
- * Returns launch's result when it resumed it, else null.
+ * Returns launch's result when it resumed it, else null: what waited is on its queue.
  */
 export function freshUndo(t0) {
   const r = store.withTasksLock(t0.home, () => {
@@ -719,8 +740,8 @@ export function freshUndo(t0) {
   const { t, pending } = r.out;
   const w = workerState(t);
   if (!isOpen(t) || !w || w.stopped || w.session !== t.fresh.session) return null;
-  const back = w.alive ? { already: true } : launch(t, { prompt: pending.map((p) => p.text).join("\n\n") || null, resume: true, mode: w.mode, model: w.model, effort: w.effort });
-  if (!back.already) return back;
+  const back = w.alive ? { ok: false } : launch(t, { prompt: pending.map((p) => p.text).join("\n\n") || null, resume: true, mode: w.mode, model: w.model, effort: w.effort });
+  if (back.ok) return back;
   for (const p of pending) enqueue(t, p.kind === "words" ? "words" : "notice", p.text);
   return null;
 }
@@ -751,10 +772,10 @@ export function deliverWords(t, text, { record, mode = null }) {
   }
   const r = w.parked ? unpark(t, text, w, { kind: "words", mode }) : launch(t, { prompt: text, resume: true, mode: mode ?? w.mode, model: w.model, effort: w.effort });
   if (r.fresh) return { ok: true, how: "fresh" };
-  // Something else brought it back first: the words go in once it runs.
-  if (r.already) {
+  // Something else brought it back first, or it is still on its way out: the words go in once it runs.
+  if (r.already || (r.held && isOpen(t))) {
     if (!enqueue(t, "words", text)) return { ok: false, why: "the task store stayed busy: your words are on its record, so say them again" };
-    return { ok: true, how: "held", why: "its worker is starting: your words go in once it runs" };
+    return { ok: true, how: "held", why: r.held ? `${r.err}: your words go in once that ends and it is back` : "its worker is starting: your words go in once it runs" };
   }
   return r.ok ? { ok: true, how: "resumed" } : { ok: false, why: `its worker could not be resumed: ${r.err}` };
 }

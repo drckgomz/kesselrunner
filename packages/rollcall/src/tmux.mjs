@@ -111,10 +111,10 @@ export const inside = (env = process.env) => !!env.TMUX && env.TMUX.split(",")[0
 // LISTING_MS, so the long-lived watcher sees a change on its next look; whatever changes the windows here
 // drops it.
 const LISTING_MS = 1000;
-const FIELDS = ["window_id", "window_name", "pane_id", "pane_current_command", "pane_dead", "@tab", "@tab_style", "@tab_back", "@falcon_dress"];
+const FIELDS = ["window_id", "window_name", "pane_id", "pane_current_command", "pane_dead", "pane_pid", "@tab", "@tab_style", "@tab_back", "@falcon_dress"];
 const listings = new Map();
 
-/** The home's windows: [{ id, name, pane, cmd, dead, tab, style, back, dress }], or null without its tmux session. */
+/** The home's windows: [{ id, name, pane, cmd, dead, pid, tab, style, back, dress }], or null without its tmux session. */
 function listing(h, opts) {
   const kept = listings.get(h);
   if (kept && Date.now() - kept.at < LISTING_MS) return kept.rows;
@@ -127,8 +127,8 @@ function listing(h, opts) {
   }
   const rows = r.ok
     ? r.out.split("\n").filter(Boolean).map((line) => {
-      const [id, name, pane, cmd, dead, tab, style, back, dress] = line.split("\t");
-      return { id, name, pane, cmd, dead, tab, style, back, dress };
+      const [id, name, pane, cmd, dead, pid, tab, style, back, dress] = line.split("\t");
+      return { id, name, pane, cmd, dead, pid: Number(pid), tab, style, back, dress };
     })
     : null;
   listings.set(h, { at: Date.now(), rows });
@@ -142,13 +142,13 @@ export function forget(h) {
 }
 
 /**
- * The task's window: { id, pane, cmd, alive, dead } (alive: the pane's foreground process is not a shell; dead: its
- * pane's process ended), or null. A pane at a shell is also one whose launch script is still loading, before its
+ * The task's window: { id, pane, pid, cmd, alive, dead } (pid: its pane's first process; alive: the pane's foreground
+ * process is not a shell; dead: its pane's process ended), or null. A pane at a shell is also one whose launch script is still loading, before its
  * program runs: supervisor.mjs workerState tells the two apart.
  */
 export function windowOf(h, task) {
   const w = listing(h)?.find((x) => x.name === task);
-  return w ? { id: w.id, pane: w.pane, cmd: w.cmd, alive: w.dead !== "1" && !!w.cmd && !SHELLS.test(w.cmd), dead: w.dead === "1" } : null;
+  return w ? { id: w.id, pane: w.pane, pid: w.pid, cmd: w.cmd, alive: w.dead !== "1" && !!w.cmd && !SHELLS.test(w.cmd), dead: w.dead === "1" } : null;
 }
 
 /** Every window in a home's tmux session, by name. */

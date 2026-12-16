@@ -131,7 +131,12 @@ if (trust) process.stdout.write("Quick safety check: Is this a project you trust
 else run();
 process.stdin.setRawMode(true);
 // Slow hooks at its exit, as a real SessionEnd can have: longer than the two seconds rollcall once gave it.
-if (fs.existsSync(ROOT + "/fake-slow-exit")) process.on("SIGHUP", () => setTimeout(() => process.exit(0), 3000));
+if (fs.existsSync(ROOT + "/fake-slow-exit")) {
+  let leaving = false;
+  const leave = () => { if (!leaving) { leaving = true; setTimeout(() => { log({ left: process.pid }); process.exit(0); }, 3000); } };
+  process.on("SIGHUP", leave);
+  for (const e of ["end", "error"]) process.stdin.on(e, leave); // its terminal closes before the signal comes
+}
 let buf = "", paste = false;
 process.stdin.on("data", (d) => {
   let s = d.toString("utf8");
@@ -2963,6 +2968,8 @@ test("one worker per task: several starts at once start it once, in one window",
 
 test("one worker per task: several resumes at once run its session once", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
   const w = await deadWorker(t);
+  // Another task's window keeps the tmux session: without one, tmux itself lets only one of them make it.
+  w.tmux("new-window", "-d", "-t", "=sv-alpha:", "-n", "t9", "sleep 600");
   w.tmux("kill-window", "-t", "=sv-alpha:=t1");
   const codes = await startAll(w, [["t1", "--resume", "a"], ["t1", "--resume", "b"], ["t1", "--resume", "c"]]);
   await sleep(500);
@@ -2994,13 +3001,13 @@ test("one worker per task: a fresh start waits for a worker slow to exit, then g
   const r = w.start(["t1", "--fresh", "replace it"]);
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stderr, /still runs/);
-  assert.equal(running(pid), true, "refused before anything was ended");
+  assert.equal(w.task().worker.alive, true, "refused before anything was ended");
 
   recordSession(w, pid, { pane: true });
   const fresh = w.start(["t1", "--fresh", "replace it"]);
   assert.equal(fresh.code, 0, fresh.stderr);
   assert.equal(w.claude.runs().length, 2);
-  assert.equal(running(pid), false, "the old worker was gone before the new one started");
+  assert.deepEqual(w.claude.lines().filter((l) => l.argv || l.left).map((l) => (l.left ? "left" : "started")), ["started", "left", "started"], "the old worker ran its exit hooks to the end before the new one started");
 });
 
 test("one worker per task: Enter in a parked tab counts as a start, so news at the same moment does not start it again", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
@@ -3062,6 +3069,7 @@ test("one worker per task: a session that still runs outside its window is not r
   const left = w.sb.session(w.wt, { id: w.task().sessions[0].id });
   left.start();
   w.tmux("kill-window", "-t", "=sv-alpha:=t1");
+  w.sup.env.ROLLCALL_EXIT_MS = "300"; // it is not on its way out: no use waiting long
   const r = w.start(["t1", "--resume", "its window is gone"]);
   assert.equal(r.code, 1, r.stdout);
   assert.match(r.stderr, /still runs/);

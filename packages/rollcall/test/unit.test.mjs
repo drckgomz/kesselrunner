@@ -378,6 +378,7 @@ test("running: one fold of a worker's status log", () => {
     [log("launch", "session", "idle", "exit"), { turn: "idle", last: "exit", launch: 1, started: true, up: 2, held: null }, "an exit leaves the last turn, and is the last thing"],
     [log("launch", "session", "idle", "parked", "exit"), { turn: "idle", last: "exit", launch: 1, started: true, up: 2, held: "parked" }, "parked stays through its exit"],
     [log("launch", "session", "idle", "parked", "exit", "session"), { turn: "idle", last: "exit", launch: 1, started: true, up: 6, held: null }, "Enter in its tab brought it back"],
+    [log("launch", "session", "idle", "parked", "enter"), { turn: "idle", last: "enter", launch: 1, started: false, up: 2, held: "parked" }, "Enter in its tab: on its way up, with no turn to follow"],
     [log("launch", "session", "idle", "stopped", "launch"), { turn: "launch", last: "launch", launch: 5, started: false, up: 5, held: null }, "a launch ends a stop"],
     [log("launch", "session", "stopped"), { turn: "launch", last: "launch", launch: 1, started: true, up: 2, held: "stopped" }, "stopped on purpose"],
     [log("launch", "session", "busy", "dialog", "delivered", "dialog-gone"), { turn: "busy", last: "busy", launch: 1, started: true, up: 2, held: null }, "other events change nothing"],
