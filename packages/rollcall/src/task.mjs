@@ -16,6 +16,7 @@ import { PICTURE_NEXT, pastedRef, picturesLater } from "./pictures.mjs";
 import { BIN, P, ago, cli, short } from "./session.mjs";
 import { sameProcess } from "./proc.mjs";
 import { STATES, allowed, isOpen, transition } from "./state.mjs";
+import { scopesOverlap } from "./glob.mjs";
 import * as store from "./store.mjs";
 import { WAITABLE, isUsage, openBlocker, openBlockers, waitLabel } from "./trouble.mjs";
 import { HARNESSES, NAMES, defaultHarness, harnessName, harnessOf, workerAdapter } from "./harness/index.mjs";
@@ -53,7 +54,7 @@ const overLimit = (what, text, limit) => (text.length > limit ? `${what} is ${te
 export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<text>" | --words-file <f>] [--note "<text>"]...
                     [--slug <s>] [--type feat|fix|refactor|test|docs] [--kind build|discuss] [--base <ref|task>]
                     [--after <id>]... [--until landed] [--hold] [--ship] [--no-worktree | --no-repo | --worktree <dir>]
-                    [--browser] [--harness claude|codex] [--account <main|spare>] [--model <m>] [--effort <e>] [--issue <n|url> | --pr <n|url> | --branch <name>]
+                    [--browser] [--folders <glob>,...] [--harness claude|codex] [--account <main|spare>] [--model <m>] [--effort <e>] [--issue <n|url> | --pr <n|url> | --branch <name>]
                                          record a task in this supervisor's home and create its worktree, with
                                          its ports, the files .worktreeinclude names and the manifest's
                                          worktree.setup running in the background
@@ -76,7 +77,7 @@ export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<te
   rollcall task list [--all] [--json]    this supervisor's open tasks (--all: finished ones too)
   rollcall task show <id|here> [--json]  one task: the owner's words, notes, sessions, output
   rollcall task interrupt <id>           the worker's turn stops, as the owner's Esc would
-  rollcall task set <id|here> [--state working|needs-you|pr-open|queued|landed|closed] [--question "<q>"]
+  rollcall task set <id|here> [--folders <glob>,...] [--state working|needs-you|pr-open|queued|landed|closed] [--question "<q>"]
                     [--pr <url>] [--title "<t>"] [--kind build|discuss]
                                          a worker's report; needs-you reaches its supervisor, the rest its owner
                                          (--kind: a discussion turned build, or back; its worker is re-briefed)
@@ -142,6 +143,16 @@ export function taskCommand(args, ctx) {
 }
 
 // ---------------------------------------------------------------- lookups
+
+/** Commas separate scopes, except inside {a,b} braces. */
+export const splitScopes = (s) => (s ?? "").split(/,(?![^{]*\})/).map((x) => x.trim()).filter(Boolean);
+
+// shortcut: read-then-write with no lock across supervisors, so two tasks made in the same instant could both pass; add a lock if that happens.
+/** Why `scope` may not be taken in repo `repoKey`: it overlaps another open task's folders (`self` is exempt), else null. */
+export function folderClash(scope, repoKey, self = null) {
+  const t = store.listTasks().find((x) => isOpen(x) && x.folders?.length && x.repo?.key === repoKey && !(self && x.home === self.home && x.id === self.id) && scopesOverlap(scope, x.folders));
+  return t ? `overlaps ${t.id}'s folders (${t.folders.join(", ")}; supervisor ${t.home}, "${t.title}")` : null;
+}
 
 /** The open task whose worktree holds `dir`, else the newest finished one there (any home). */
 export function taskAt(dir) {
@@ -246,6 +257,7 @@ async function create(args, ctx) {
   const [effort] = ctx.flag(args, "--effort");
   const [harnessArg] = ctx.flag(args, "--harness");
   const [accountArg] = ctx.flag(args, "--account");
+  const [foldersArg] = ctx.flag(args, "--folders");
   const [adopt] = ctx.flag(args, "--worktree");
   const [issueArg] = ctx.flag(args, "--issue");
   const [prArg] = ctx.flag(args, "--pr");
@@ -281,6 +293,9 @@ async function create(args, ctx) {
   if (!info && !noRepo) ctx.fail(`${dir ?? adopt ?? "this folder"} is not inside a git checkout (pass --repo <dir>, or --no-repo for a job on the machine)`);
   const repo = noRepo ? { key: null, name: "no repo" } : repoKey(info);
   const main = noRepo ? store.machineFolder() : mainCheckout(info);
+  const folders = splitScopes(foldersArg);
+  const clash = folders.length && folderClash(folders, repo.key);
+  if (clash) ctx.fail(`--folders ${clash}; nothing was created`);
   // An existing worktree the owner wants carried on ("continue there"): the task takes it over, on its branch.
   const own = adopt !== undefined ? locate(adopt) : null;
   if (adopt !== undefined) {
@@ -334,7 +349,7 @@ async function create(args, ctx) {
       repo: { key: repo.key, name: repo.name, main }, worktree, branch: branchName, base, baseSha: null,
       words: [...(from?.words ? [{ at: now, text: from.words.slice(0, MAX_WORDS), via: "issue" }] : []), ...(words?.trim() ? [{ at: now, text: words.slice(0, MAX_WORDS) }] : [])],
       notes: notes.filter((x) => x.trim()).map((x) => ({ at: now, by: g ? "supervisor" : "a shell", text: x.trim() })), sessions: [],
-      after, output: null, createdAt: now, ...(from ? { from: from.record, ...(from.pr ? { pr: from.pr } : {}) } : {}), ...(until ? { until } : {}), ...(ship ? { ship: true } : {}), ...(browser ? { browser: true } : {}), ...(hold ? { hold: true } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), harness, ...(account !== DEFAULT_ACCOUNT ? { account } : {}),
+      after, output: null, createdAt: now, ...(from ? { from: from.record, ...(from.pr ? { pr: from.pr } : {}) } : {}), ...(until ? { until } : {}), ...(ship ? { ship: true } : {}), ...(browser ? { browser: true } : {}), ...(hold ? { hold: true } : {}), ...(folders.length ? { folders } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), harness, ...(account !== DEFAULT_ACCOUNT ? { account } : {}),
     };
     store.writeTask(t);
     return t;
@@ -585,9 +600,13 @@ function set(args, ctx) {
   const [pr] = ctx.flag(args, "--pr");
   const [title] = ctx.flag(args, "--title");
   const [kind] = ctx.flag(args, "--kind");
+  const [foldersArg] = ctx.flag(args, "--folders");
   if (args.length) ctx.fail(`task set: unknown argument "${args[0]}" (rollcall task set --help)`);
   if (state && !STATES.includes(state)) ctx.fail(`--state is one of ${STATES.join(", ")}`);
   if (kind !== undefined && !KINDS.includes(kind)) ctx.fail(`--kind is one of ${KINDS.join(", ")}`);
+  const folders = foldersArg === undefined ? undefined : splitScopes(foldersArg);
+  const clash = folders?.length && folderClash(folders, t0.repo?.key, t0);
+  if (clash) ctx.fail(`--folders ${clash}`);
   let questions = null;
   if (askJson !== undefined) {
     let raw = null;
@@ -620,6 +639,7 @@ function set(args, ctx) {
     if (pr) t.pr = pr.trim();
     if (title) t.title = store.clip(store.oneLine(title), 80);
     if (kind) t.kind = kind;
+    if (folders) { if (folders.length) t.folders = folders; else delete t.folders; }
   });
   // A worker briefed for the other kind works to the wrong contract (a discussion turned build shipped a PR
   // nobody tracked): it hears what changed, unless it made the change itself.
