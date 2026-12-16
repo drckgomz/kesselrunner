@@ -750,6 +750,17 @@ test("a fresh start on a swapped login is refused before the running worker is t
   assert.doesNotThrow(() => process.kill(w.claude.runs()[1].pid, 0), "and its process still runs");
 });
 
+test("moving a task's Claude account leaves a Codex usage wait alone", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.sb.root, "fake-auth"), JSON.stringify({ loggedIn: true, orgId: "org-1" }));
+  const file = join(w.sb.home, "_supervisors/alpha/tasks/t1.json");
+  const task = JSON.parse(readFileSync(file, "utf8"));
+  const wait = { on: "usage-codex", until: Date.now() + 3600_000, at: Date.now() };
+  write(file, JSON.stringify({ ...task, harness: "codex", wait }));
+  assert.equal(w.sup.cli(["task", "move", "t1", "--account", "spare"]).code, 0);
+  assert.deepEqual(w.task().wait, wait);
+});
+
 test("a worker's AskUserQuestion becomes the task's question, and the supervisor hears it with the picker to open", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
   const w = world(t);
   assert.equal(w.start(["t1"]).code, 0);

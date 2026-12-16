@@ -89,4 +89,10 @@ test("a start is refused, never redirected, when a login is missing or is not th
   assert.ok(!swapped.err.includes("someone@example.com") && !swapped.err.includes("org-"), "no identity in the message");
   status("org-1", false);
   assert.match(accountGate("main", fake).err, /not logged in/);
+  // A probe that says nothing proves no identity: a pinned role and the spare refuse; an unpinned main stays compatible.
+  writeFileSync(fake, "#!/bin/sh\nexit 1\n");
+  assert.match(accountGate("main", fake).err, /could not read/);
+  assert.match(accountGate("spare", fake).err, /could not read/);
+  rmSync(join(home, "accounts.json"));
+  assert.deepEqual(accountGate("main", fake), { ok: true });
 });
