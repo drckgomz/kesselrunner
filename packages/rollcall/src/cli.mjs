@@ -228,6 +228,7 @@ function back(args) {
   if (!h || args.length > 1) return usageError("usage: rollcall back <supervisor>");
   if (!store.listHomes().includes(h)) fail(`no supervisor named ${h}`);
   if (!unparkHome(h)) fail(`${h} is not parked`);
+  store.writeHomeFile(h, "relaunch", null);
   writeWindow(h, comeBack(h), { prompt: backText(h) });
   return 0;
 }

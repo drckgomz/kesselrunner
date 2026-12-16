@@ -2,7 +2,7 @@
 // the event cursor (partial lines, pruning), status output, new supervisors' names, what a worker's open
 // prompt asks, who wrote a prompt, what a worker's status log says, process identity.
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,7 @@ import { branch, locate, normalizeRemote, repoKey } from "../src/git.mjs";
 import { globToRegExp, matchScope } from "../src/glob.mjs";
 import { pidAlive, sameProcess, startOf } from "../src/proc.mjs";
 import { isAlive, isHolding } from "../src/session.mjs";
-import { HOME_NAME, appendStatus } from "../src/store.mjs";
+import { HOME_NAME, appendStatus, homeDir, withHomeLock } from "../src/store.mjs";
 import { CHARACTERS, SHIPS, idOf, nameOf, pickName, running, taskOfQuestion, unpark } from "../src/supervisor.mjs";
 import { draftIn, watching } from "../src/tmux.mjs";
 import { git, sandbox } from "./helpers.mjs";
@@ -387,9 +387,23 @@ test("running: one fold of a worker's status log", () => {
   assert.deepEqual([launched.launch.mode, launched.launch.model, launched.launch.effort, launched.turn.bg, launched.turn.last], ["auto", "opus", "high", [1], "done"]);
 });
 
+test("a clock that steps (WSL, a laptop back from sleep) leaves a running process the same one", { skip: process.platform !== "linux" && "ps reads its start off the clock on Linux only" }, (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rc-clock-"));
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; rmSync(dir, { recursive: true, force: true }); });
+  // ps on Linux adds a process's age to the boot time, which moves with the clock: an hour later at each look here.
+  writeFileSync(join(dir, "ps"), `#!/bin/sh\necho x >> ${dir}/n\ndate -u -d "@$(( $(date +%s) + 3600 * $(wc -l < ${dir}/n) ))" "+%a %b %e %H:%M:%S %Y"\n`, { mode: 0o755 });
+  process.env.PATH = `${dir}:${path}`;
+  const start = startOf(process.pid);
+  assert.equal(sameProcess(process.pid, start), true);
+  assert.equal(isHolding({ pid: process.pid, pidStart: start }), true, "a supervisor still holds its name");
+});
+
 test("a process is its id and its start time: a reused id is another process", () => {
   const start = startOf(process.pid);
-  assert.ok(Number.isInteger(start) && start <= Date.now() && start > Date.now() - 3600_000, "ps gives this process's start");
+  const linux = process.platform === "linux"; // there it counts from boot, which no clock moves
+  const now = linux ? uptime() * 1000 : Date.now();
+  assert.ok(Number.isInteger(start) && start <= now + 1000 && start > now - 3600_000, "this process's start");
   assert.equal(start, startOf(process.pid), "and the same one each time");
   assert.equal(pidAlive(process.pid), true, "no recorded start: the id alone");
   assert.equal(pidAlive(process.pid, start), true);
@@ -401,7 +415,8 @@ test("a process is its id and its start time: a reused id is another process", (
   assert.equal(startOf(99_999_999), null);
 
   // The Mac stayed up and the id came round: only the start time tells.
-  assert.equal(pidAlive(process.pid, start + 1000), true, "the check every hook makes spawns nothing and cannot see this");
+  assert.equal(pidAlive(process.pid, start + 1000), !linux, "the check every hook makes spawns nothing, so off Linux it cannot see this");
+  if (linux) assert.equal(sameProcess(process.pid, Date.now()), true, "a start an older rollcall recorded, off the clock: the id alone");
   assert.equal(sameProcess(process.pid, start), true);
   assert.equal(sameProcess(process.pid, start + 1000), false);
   assert.equal(sameProcess(process.pid), true, "no recorded start: the id alone");
@@ -431,4 +446,29 @@ test("callAt finds when a tool call went into a transcript", () => {
   assert.equal(callAt(entries, "toolu_1"), Date.parse("2026-11-15T15:24:56.684Z"));
   assert.equal(callAt(entries, "toolu_2"), null);
   assert.equal(callAt(entries, undefined), null);
+});
+
+test("a home's lock: one taken over as abandoned is the new holder's to release, and one a clock left in the future is abandoned", (t) => {
+  const was = process.env.ROLLCALL_HOME;
+  process.env.ROLLCALL_HOME = mkdtempSync(join(tmpdir(), "rc-lock-"));
+  t.after(() => { rmSync(process.env.ROLLCALL_HOME, { recursive: true, force: true }); if (was === undefined) delete process.env.ROLLCALL_HOME; else process.env.ROLLCALL_HOME = was; });
+  const lock = join(homeDir("alpha"), ".home.lock");
+  const aged = (ms) => { const at = new Date(Date.now() + ms); utimesSync(lock, at, at); };
+
+  // The clock jumps ahead while the first holder works: a second takes the lock, and still has it when the first ends.
+  withHomeLock("alpha", () => {
+    aged(-10_000);
+    rmSync(lock, { recursive: true });
+    mkdirSync(lock);
+    writeFileSync(join(lock, "second"), "");
+  });
+  assert.deepEqual(readdirSync(lock), ["second"]);
+  assert.equal(withHomeLock("alpha", () => 1), null, "held: no third gets in");
+  aged(-10_000);
+  assert.deepEqual(withHomeLock("alpha", () => readdirSync(lock).length), { out: 1 }, "its holder crashed: taken over");
+  assert.equal(existsSync(lock), false, "and released");
+
+  mkdirSync(lock);
+  aged(3600_000);
+  assert.deepEqual(withHomeLock("alpha", () => 1), { out: 1 });
 });

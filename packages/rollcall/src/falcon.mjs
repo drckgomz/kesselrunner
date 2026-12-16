@@ -23,7 +23,7 @@ import { holderOf, nameOf, pickName } from "./supervisor.mjs";
 import * as tmux from "./tmux.mjs";
 import { decisionsOf } from "./task.mjs";
 import { view } from "./watch.mjs";
-import { backText, comeBack, lastSession, startWindow, unparkHome } from "./window.mjs";
+import { backText, comeBack, lastSession, startOnce } from "./window.mjs";
 
 const USAGE = `falcon - open a supervisor in this terminal tab, the way \`claude\` opens a session.
 
@@ -74,7 +74,7 @@ export async function main(argv) {
 /** A new supervisor: the next free name, reserved by making its home, then its window. */
 function start() {
   const h = reserve();
-  const r = startWindow(h, { session: randomUUID(), cwd: process.cwd(), resume: false });
+  const r = startOnce(h, () => ({ back: { session: randomUUID(), cwd: process.cwd(), resume: false } }));
   if (!r.ok) fail(`could not open ${h}'s window: ${r.err}`);
   return attach(h);
 }
@@ -98,9 +98,12 @@ function open(h, again) {
   if (!tmux.windowOf(h, h)?.alive) {
     const holder = holderOf(h);
     if (holder) fail(`${h} is open in another terminal (session ${short(holder.id)}). Quit it there with /exit, then run ${again} again.`);
-    const parked = unparkHome(h);
-    const r = startWindow(h, comeBack(h), { prompt: parked ? backText(h) : null });
-    if (!r.ok) fail(`could not open ${h}'s window: ${r.err}`);
+    const r = startOnce(h, (parked) => {
+      store.writeHomeFile(h, "relaunch", null); // the owner steps in: rollcall's own tries count anew
+      return { back: comeBack(h), prompt: parked ? backText(h) : null };
+    });
+    // Another terminal, or the watcher, starts it right now: this one shows it too.
+    if (!r.ok && !(r.alive && tmux.windowOf(h, h))) fail(`could not open ${h}'s window: ${r.err}`);
   }
   return attach(h);
 }

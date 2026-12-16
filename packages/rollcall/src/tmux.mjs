@@ -175,6 +175,9 @@ export function runInWindow(h, name, cwd, argv, { first = false } = {}) {
   if (has.ok) {
     // The window may be there after all, on the server revive() brought back.
     const again = windowOf(h, name);
+    // The session is there but its windows were not listed (a loaded machine): the window may exist, and a second
+    // one beside it once grew to 34 supervisors.
+    if (!again && !listing(h)) return { ok: false, out: "", err: "rollcall's tmux server did not list its windows: try again shortly" };
     forget(h);
     if (again) return tmux(["respawn-pane", "-k", "-t", again.pane, "-c", cwd, "--", ...argv]);
     return tmux(["new-window", "-d", ...(first ? ["-b", "-t", `=${s}:^`] : ["-t", `=${s}:`]), "-n", name, "-c", cwd, "--", ...argv]);
@@ -273,6 +276,12 @@ export const clients = (h) => allClients().filter((c) => c.session === sessionNa
 export function lastUsed(h, name) {
   const w = windowOf(h, name);
   return w ? Math.max(0, ...allClients().filter((c) => c.window === w.id).map((c) => c.activity)) : 0;
+}
+
+/** Puts `text` (no #) in the tab bar of every terminal on rollcall's server until a key is pressed there. */
+export function announce(text) {
+  clientList = null;
+  for (const c of allClients()) tmux(["display-message", "-d", "0", "-c", c.name, text]);
 }
 
 /** Shows window `name` in every terminal on this home's session: a click on its tab, done for the owner. */

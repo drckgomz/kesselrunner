@@ -1769,7 +1769,7 @@ function falconWorld(t) {
     write(file, `${JSON.stringify({ type: "user", cwd })}\n`);
     return file;
   };
-  return { ...w, falcon, windows, homeFile, transcript };
+  return { ...w, falcon, falconEnv: env, windows, homeFile, transcript };
 }
 
 /** /exit in supervisor h's window: the fake quits as Claude Code would, and the window closes. */
@@ -2252,7 +2252,7 @@ test("news a supervisor took and never finished comes back: crashed, it resumes 
   // It dies mid-turn: no Stop, no goodbye, nothing left in its window.
   await w.sup.crash();
   process.kill(w.claude.runs()[0].pid, "SIGKILL");
-  const run = watcher(w, {}, "falcon");
+  const run = watcher(w, { ROLLCALL_RELAUNCH_MINUTE_MS: "1" }, "falcon");
   t.after(() => run.proc.kill());
   await until(() => w.claude.runs().length === 2, { timeout: 5000 });
   const back = w.claude.runs()[1];
@@ -2810,4 +2810,103 @@ test("a tmux server that does not answer keeps its windows: nothing reads them a
     assert.match(r.err, /did not answer/);
     assert.deepEqual(m.serverPids(), [pid], "no second server");
   } finally { process.kill(pid, "SIGCONT"); }
+});
+
+// ---------------------------------------------------------------- one supervisor per name, and its relaunches
+
+/** A falcon supervisor that died with no goodbye while news waits for it, in a folder Claude Code asks to trust. */
+async function deadSupervisor(t) {
+  const w = await falconSupervisor(t);
+  assert.equal(w.sup.cli(["task", "new", "chat header", "--repo", w.sb.main, "--no-worktree"]).code, 0);
+  assert.equal(w.sup.cli(["task", "note", "t1", "reply: the header is done"], { env: { ROLLCALL_TASK: "falcon:t1" } }).code, 0);
+  await w.sup.crash();
+  process.kill(w.claude.runs()[0].pid, "SIGKILL");
+  await until(() => /Claude Code stopped/.test(w.pane()), { timeout: 5000 });
+  write(join(w.sb.root, "fake-trust"), "");
+  /** Minutes pass: every moment rollcall recorded about its starts is that much older. */
+  const pass = (minutes) => {
+    for (const name of ["back", "starting", "relaunch"]) {
+      const x = homeFile(w, name, "falcon");
+      if (x) write(join(w.sb.home, "_supervisors/falcon", `${name}.json`), JSON.stringify({ ...x, at: x.at - minutes * 60_000, ...(x.diedAt ? { diedAt: x.diedAt - minutes * 60_000 } : {}) }));
+    }
+  };
+  /** The owner's "No, exit" at the trust prompt, or anything else that ends the start there. */
+  const refuse = async () => {
+    const { pid } = w.claude.runs().at(-1);
+    await until(() => /do you trust|project you trust/i.test(w.pane()), { timeout: 5000 });
+    w.tmux("send-keys", "-t", "=sv-falcon:=falcon", "Enter");
+    await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, { timeout: 5000 });
+    await until(() => /Claude Code stopped/.test(w.pane()), { timeout: 5000 });
+  };
+  return { ...w, pass, refuse };
+}
+
+test("relaunch storm: a supervisor stuck at the trust prompt gets no second window, though tmux is too slow to list the first", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadSupervisor(t);
+  // tmux as a loaded machine has it: the listing times out, everything else gets through.
+  const real = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
+  const slow = join(w.sb.root, "slow-bin");
+  write(join(slow, "tmux"), `#!/bin/sh\n[ "$3" = list-windows ] && exit 1\nexec ${real} "$@"\n`);
+  chmodSync(join(slow, "tmux"), 0o755);
+  const PATH = `${slow}:${w.sup.env.PATH ?? process.env.PATH}`;
+  for (let i = 0; i < 4; i++) { look(w, { PATH }, "falcon"); w.pass(20); }
+  assert.deepEqual(w.windows("falcon"), ["falcon"]);
+});
+
+test("relaunch storm: a supervisor that keeps failing to start is tried after 1, 5 and 15 minutes, whichever watcher looks, then the owner hears and it stops", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadSupervisor(t);
+  const starts = () => w.claude.runs().length - 1;
+  // Each look is a watcher of its own: one that was replaced must not start the count over.
+  const looks = async (n, why) => { look(w, {}, "falcon"); look(w, {}, "falcon"); await sleep(300); assert.equal(starts(), n, why); };
+  await looks(0, "just died: not yet");
+  for (const [i, minutes] of [1, 5, 15].entries()) {
+    w.pass(minutes - 0.5);
+    await looks(i, `under ${minutes} minutes: not yet`);
+    w.pass(0.5);
+    look(w, {}, "falcon");
+    await until(() => starts() === i + 1, { timeout: 5000 });
+    w.pass(60);
+    await looks(i + 1, "it waits on the trust prompt: alive, so nothing starts beside it");
+    await w.refuse();
+    if (i < 2) await looks(i + 1, "an hour at the prompt used up none of the next wait");
+  }
+  assert.equal(notified(w).filter((x) => /did not start/.test(x.text)).length, 0);
+  w.pass(1);
+  await looks(3, "three failed: no more");
+  w.pass(600);
+  await looks(3, "however long");
+  const told = feed(w, "falcon").filter((x) => /did not start/.test(x));
+  assert.equal(told.length, 1, "the owner hears once");
+  assert.match(told[0], /^Supervisor falcon did not start: rollcall's 3 retries failed, so it stopped trying\. .*falcon resume falcon/);
+
+  // The owner brings it back: the count starts over.
+  assert.equal(w.falcon(["resume", "falcon"]).code, 0);
+  await until(() => starts() === 4, { timeout: 5000 });
+  assert.equal(homeFile(w, "relaunch", "falcon"), null);
+});
+
+test("a start marker from a clock that has since gone back holds up no start", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await falconSupervisor(t);
+  await w.sup.crash();
+  w.tmux("kill-window", "-t", "=sv-falcon:=falcon");
+  write(join(w.sb.home, "_supervisors/falcon/starting.json"), JSON.stringify({ at: Date.now() + 3600_000 }));
+  const r = w.falcon(["resume", "falcon"]);
+  assert.equal(r.code, 0, r.stderr);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+});
+
+test("one supervisor per name: falcon resume from several terminals at once starts it once", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await falconSupervisor(t);
+  await w.sup.crash();
+  w.tmux("kill-window", "-t", "=sv-falcon:=falcon");
+  rmSync(join(w.sb.home, "_supervisors/falcon/starting.json"), { force: true }); // its first start is long over
+  const opened = await Promise.all([1, 2, 3, 4].map(() => new Promise((res) => {
+    const p = spawn(process.execPath, [FALCON, "resume", "falcon"], { cwd: w.sb.main, stdio: "ignore", env: { ...w.falconEnv } });
+    p.on("exit", res);
+  })));
+  await until(() => w.claude.runs().length >= 2, { timeout: 5000 });
+  await sleep(500);
+  assert.deepEqual(opened, [0, 0, 0, 0], "each terminal shows it");
+  assert.deepEqual(w.windows("falcon"), ["falcon"]);
+  assert.equal(w.claude.runs().length, 2, "the first start, and one more");
 });

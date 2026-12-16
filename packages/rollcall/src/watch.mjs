@@ -39,7 +39,7 @@ import { allDecisions, mergeSeen, ownerTypedInWorker, queueState, shipHolds } fr
 import * as tmux from "./tmux.mjs";
 import { fullest, nearPct, recordClaude, refreshCodex, usageLine, when } from "./usage.mjs";
 import { HARNESSES, harnessOf } from "./harness/index.mjs";
-import { comeBack, contextOf, markBack, startWindow, supervisorMark } from "./window.mjs";
+import { comeBack, contextOf, isStarting, startOnce, startWindow, supervisorMark } from "./window.mjs";
 
 const ms = (name, dflt) => { const v = Number(process.env[name]); return Number.isFinite(v) && v > 0 ? v : dflt; };
 // A task waits on the owner this long before the first notification, then reminds every 10 minutes.
@@ -923,10 +923,11 @@ const settleMs = () => ms("ROLLCALL_SETTLE_MS", 2_000);
 const MAX_MISSES = 3;
 // A supervisor's window stays as it is while the owner uses it this recently.
 const handOverQuietMs = () => ms("ROLLCALL_HAND_OVER_QUIET_MS", 2 * 60_000);
-const BACK_TRIES = 3;
-const BACK_WINDOW_MS = 10 * 60_000;
-// A window just brought back runs its shell before Claude Code starts: not crashed, and not to be started twice.
-const BACK_START_MS = 20_000;
+// How long after it died, or after a start that failed, each relaunch of a supervisor waits; after the last one fails
+// the owner hears.
+const relaunchMs = () => [1, 5, 15].map((m) => m * ms("ROLLCALL_RELAUNCH_MINUTE_MS", 60_000));
+// A start counts as failed unless its supervisor stays up this long.
+const UP_MS = 10 * 60_000;
 
 /** The session-start, prompt and Stop hooks of a session holding home `h` keep this: where its turn stands. */
 const markTurn = (h, g, idle, now) => store.writeHomeFile(h, "turn", { session: g.id, idle, at: now });
@@ -1007,10 +1008,13 @@ function supervisorNow(h, now) {
   }
   if (inWindow) return { at: "starting" };
   if (store.readHomeFile(h, "parked")) return { at: "parked" };
-  if (now - (store.readHomeFile(h, "back")?.at ?? 0) < BACK_START_MS) return { at: "starting" };
+  if (isStarting(h)) return { at: "starting" };
   const lock = store.readHomeFile(h, "lock");
   const g = lock?.session ? store.readGlobal(lock.session) : null;
-  return { at: g && !g.endedAt && store.readHomeFile(h, "falcon") ? "crashed" : "closed" };
+  // A relaunch that never came up left no goodbye, though the session before it may have (it was parked).
+  const rec = store.readHomeFile(h, "relaunch");
+  const left = rec ? [g, rec.session ? store.readGlobal(rec.session) : null].some((x) => x?.endedAt > rec.at) : !g || !!g.endedAt;
+  return { at: !left && store.readHomeFile(h, "falcon") ? "crashed" : "closed" };
 }
 
 /** Prompts typed that never arrived, in a row, and when the last one was found lost. */
@@ -1044,40 +1048,56 @@ function reclaim(h, s, now) {
   store.writeHomeFile(h, "delivery", null);
 }
 
-/** Times this watcher brought a dead supervisor back: one that keeps dying is left for the owner. */
-const backs = [];
-
 /**
- * Brings supervisor `h` back for its `queued` news, under its home's lock, so Enter in its tab (which takes the
- * same lock) and this never both do: resumed with the news as its prompt, or a fresh supervisor, which the
- * watcher hands the news once its first turn ends. On a failed start it stays parked, its news queued.
+ * Brings supervisor `h` back for its `queued` news (startOnce, so never beside a live one): resumed with the news as
+ * its prompt, or a fresh supervisor, which the watcher hands the news once its first turn ends. One parked starts at
+ * once; one that died is tried again after each of relaunchMs, then left for the owner. The tries are on disk
+ * (relaunch.json: { tries, at, session, diedAt }), since a watcher is replaced often. Each wait counts from when the
+ * last start was seen dead, not from that start: one can sit at the trust prompt for an hour before it ends.
  */
 function bringBack(h, queued, why, now) {
   // News nothing stands behind any more (a question the owner answered meanwhile) is no reason to start a session.
   if (!wakeText(h, queued)) { store.ackWakes(h, queued.map((w) => w.name)); return; }
-  if (why === "crashed") {
-    while (backs.length && now - backs[0] > BACK_WINDOW_MS) backs.shift();
-    if (backs.length >= BACK_TRIES) return;
-    backs.push(now);
+  const rec = store.readHomeFile(h, "relaunch");
+  if (!rec && why === "crashed") { store.writeHomeFile(h, "relaunch", { tries: 0, at: now, diedAt: now }); return; }
+  const waits = relaunchMs();
+  if (rec && rec.tries >= waits.length) {
+    // Under the lock, so of two watchers that overlap only one tells the owner.
+    const first = store.withHomeLock(h, () => {
+      const x = store.readHomeFile(h, "relaunch");
+      if (!x || x.told) return false;
+      store.writeHomeFile(h, "relaunch", { ...x, told: true });
+      return true;
+    });
+    if (!first?.out) return;
+    const text = `Supervisor ${h} did not start: rollcall's ${rec.tries} retries failed, so it stopped trying. See what its tab says, then run falcon resume ${h}.`;
+    told(h, null, text, { sound: true });
+    tmux.announce(text);
+    return;
   }
-  store.withHomeLock(h, () => {
-    const parked = store.readHomeFile(h, "parked");
-    if (why === "parked" && !parked) return;
-    const b = comeBack(h, store.readHomeFile(h, "falcon")?.cwd ?? process.cwd());
-    markBack(h);
-    store.writeHomeFile(h, "parked", null);
-    const shown = new Map();
-    const text = b.resume ? wakeText(h, queued, { shown }) : null;
+  if (rec && !rec.diedAt) { store.writeHomeFile(h, "relaunch", { ...rec, diedAt: now }); return; }
+  if (rec && !store.past(rec.diedAt, waits[rec.tries])) return;
+  const shown = new Map();
+  let b = null;
+  let text = null;
+  const started = startOnce(h, (parked) => {
+    if (why === "parked" && !parked) return null;
+    b = comeBack(h, store.readHomeFile(h, "falcon")?.cwd ?? process.cwd());
+    text = b.resume ? wakeText(h, queued, { shown }) : null;
+    store.writeHomeFile(h, "relaunch", { tries: rec ? rec.tries + 1 : 0, at: now, session: b.session });
     const first = why === "parked" ? "was parked while idle, and news from its tasks brought it back" : "stopped without warning, and news from its tasks brought it back";
-    const prompt = text ? `${P} Supervisor ${h} ${first}.\n${text}` : null;
-    const started = startWindow(h, b, { prompt });
-    if (started.ok && text) {
-      store.markDelivered(h, queued.map((w) => w.name));
-      store.writeHomeFile(h, "delivery", { session: b.session, at: now });
-      markReported(h, shown);
-    }
-    if (!started.ok) store.writeHomeFile(h, "parked", { ...parked, failed: started.err });
+    return { back: b, prompt: text ? `${P} Supervisor ${h} ${first}.\n${text}` : null };
   });
+  if (!started.ok || !text) return;
+  store.markDelivered(h, queued.map((w) => w.name));
+  store.writeHomeFile(h, "delivery", { session: b.session, at: now });
+  markReported(h, shown);
+}
+
+/** A supervisor that stayed up since its last start is well again: its tries count anew. */
+function relaunchDone(h, s) {
+  const rec = s.holder ? store.readHomeFile(h, "relaunch") : null;
+  if (rec && store.past(rec.at, UP_MS)) store.writeHomeFile(h, "relaunch", null);
 }
 
 // News for the supervisor held this long by anything but a running turn reaches the owner once as a notice, whatever
@@ -1092,6 +1112,7 @@ const heldTold = new Set();
  */
 export function heldWhy(h, s, now) {
   if (trouble.paused()) return "rollcall holds it while Claude's usage limit is open. If Claude works again, `rollcall blockers clear usage` lets it through";
+  if (s.at === "starting" && !isStarting(h)) return "its supervisor's tab is open but has not started: answer what it asks there (a trust or login prompt)";
   if (s.at === "terminal") return "its supervisor runs outside falcon, so it goes in with your next line to that supervisor";
   if (s.at === "idle" && now - tmux.lastUsed(h, h) >= keyQuietMs() && tmux.draft(h, h)) return "words left in the supervisor's prompt box keep rollcall from typing. Send or clear them";
   return null;
@@ -1161,10 +1182,16 @@ function handOver(h, s, now) {
   tmux.forget(h);
   if (now - tmux.lastUsed(h, h) < handOverQuietMs() || tmux.draft(h, h)) return false;
   const cwd = store.readHomeFile(h, "falcon")?.cwd;
-  const lock = store.readHomeFile(h, "lock");
-  store.writeHomeFile(h, "lock", null);
-  const r = startWindow(h, { session: randomUUID(), cwd: cwd && existsSync(cwd) ? cwd : homedir(), resume: false });
-  if (!r.ok) { store.writeHomeFile(h, "lock", lock); return false; }
+  // Under the home's lock, so no other session takes the name between the old one letting go and the fresh one's start.
+  const r = store.withHomeLock(h, () => {
+    const lock = store.readHomeFile(h, "lock");
+    if (holderOf(h)?.id !== s.holder.id) return false;
+    store.writeHomeFile(h, "lock", null);
+    const { ok } = startWindow(h, { session: randomUUID(), cwd: cwd && existsSync(cwd) ? cwd : homedir(), resume: false });
+    if (!ok) store.writeHomeFile(h, "lock", lock);
+    return ok;
+  });
+  if (!r?.out) return false;
   told(h, null, `Supervisor ${h} reached ${pct}% of its context, so a fresh session took over from its task records. Your tasks carry on.`);
   return true;
 }
@@ -1314,6 +1341,7 @@ export async function watchHome(h, { once = false } = {}) {
       try {
         closeAnsweredPicker(h, s, now);
         reclaim(h, s, now);
+        relaunchDone(h, s);
         drain(h, s, now);
         if (looked) {
           const quiet = supervisorDue(h, now);
