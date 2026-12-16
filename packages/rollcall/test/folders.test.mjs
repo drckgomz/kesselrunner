@@ -1,6 +1,7 @@
 // Done when: a task declares its folders (task new/set --folders), and rollcall refuses a claim, or another
 // task's folders, that overlap an open task's; a closed task frees its folders.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { scopesOverlap } from "../src/glob.mjs";
 import { sandbox } from "./helpers.mjs";
@@ -30,7 +31,7 @@ test("a claim, or another task's folders, overlapping an open task's folders is 
   assert.match(sup.cli(["task", "set", "t2", "--folders", "src/api"]).stderr, /overlaps t1's folders/);
 
   // A session in t2's worktree claims inside t1's folders: refused; inside its own: fine.
-  const w = sb.worktree("ui-work");
+  const w = join(sb.main, ".claude/worktrees/ui-work");
   const ui = sb.session(w);
   ui.start();
   sup.cli(["task", "set", "t2", "--folders", "src/ui"]);

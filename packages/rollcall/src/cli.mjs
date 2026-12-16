@@ -30,7 +30,7 @@ import { allowAll, answerHeld, awayState, heldView, setAway } from "./away.mjs";
 import { ensureWatcher, holderOf, homeOf, idOf, label, pickName, releaseHome, takeHome, taskEnv, workerState } from "./supervisor.mjs";
 import { isOpen } from "./state.mjs";
 import { KINDS, closeBlocker, diskRunEnded, notify, lines as troubleLines } from "./trouble.mjs";
-import { USAGE as TASK_USAGE, mergeHold, mergeSeen, skillStamp, taskAt, taskCommand, visibleTasks } from "./task.mjs";
+import { USAGE as TASK_USAGE, folderClash, mergeHold, mergeSeen, skillStamp, splitScopes, taskAt, taskCommand, visibleTasks } from "./task.mjs";
 import { pickPictures } from "./pictures.mjs";
 import * as tmux from "./tmux.mjs";
 
@@ -375,12 +375,15 @@ function status(args) {
 
 function claim(args) {
   // Commas separate scopes, except inside {a,b} braces.
-  const scope = flag(args, "--scope").flatMap((s) => s.split(/,(?![^{]*\})/)).map((s) => s.trim()).filter(Boolean);
+  const scope = flag(args, "--scope").flatMap(splitScopes);
   // Capped here too: the intent also lives on the record, which every peer reads.
   const intent = store.clip(store.oneLine(args.join(" ")));
   if (!intent) fail('usage: rollcall claim "<intent>" [--scope <glob>]...');
   const g = requireSelf();
   const { info, repo } = repoHere();
+  const env = taskEnv();
+  const clash = scope.length && folderClash(scope, repo.key, env ? store.readTask(env.home, env.id) : taskAt(process.cwd()));
+  if (clash) fail(`claim refused: it ${clash}`);
   withRecord(g, info, repo, (rec) => {
     rec.claim = { intent, scope, at: Date.now() };
     rec.lastIntent = intent;
