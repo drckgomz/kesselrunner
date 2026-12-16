@@ -130,7 +130,7 @@ export function writeLaunch(t, { prompt, resume = false, session: pick = null, m
   const browser = wantsBrowser(t);
   const files = store.filesDir(t.home, t.id);
   if (browser) mkdirSync(files, { recursive: true });
-  // A task on another Claude account (`--account b`) runs on that account's config folder, logged in to its own plan.
+  // A task on another Claude account (`--account spare`) runs on that account's config folder, logged in to its own plan.
   const account = accountDir(accountOf(t));
   const lines = [
     ...preamble(t, { browser, files }),

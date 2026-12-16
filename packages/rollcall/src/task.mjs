@@ -19,8 +19,9 @@ import { STATES, allowed, isOpen, transition } from "./state.mjs";
 import * as store from "./store.mjs";
 import { WAITABLE, isUsage, openBlocker, openBlockers, waitLabel } from "./trouble.mjs";
 import { HARNESSES, NAMES, defaultHarness, harnessName, harnessOf, workerAdapter } from "./harness/index.mjs";
+import { bin as claudeBin } from "./harness/claude.mjs";
 import { usageLine, usageOf } from "./usage.mjs";
-import { DEFAULT as DEFAULT_ACCOUNT, accountName, accountOf, accountReady, accountTitle } from "./accounts.mjs";
+import { DEFAULT as DEFAULT_ACCOUNT, accountName, accountGate, accountOf, accountTitle } from "./accounts.mjs";
 import { runtimeLines, runtimeOf, spotlightOf } from "./checkout.mjs";
 // The code that changes a checkout's runtime (runtime.mjs, archive.mjs, runtime-cli.mjs) loads only in the commands that
 // use it: every hook imports this module, and each module it loads is time on every tool call.
@@ -52,7 +53,7 @@ const overLimit = (what, text, limit) => (text.length > limit ? `${what} is ${te
 export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<text>" | --words-file <f>] [--note "<text>"]...
                     [--slug <s>] [--type feat|fix|refactor|test|docs] [--kind build|discuss] [--base <ref|task>]
                     [--after <id>]... [--until landed] [--hold] [--ship] [--no-worktree | --no-repo | --worktree <dir>]
-                    [--browser] [--harness claude|codex] [--account <a|b>] [--model <m>] [--effort <e>] [--issue <n|url> | --pr <n|url> | --branch <name>]
+                    [--browser] [--harness claude|codex] [--account <main|spare>] [--model <m>] [--effort <e>] [--issue <n|url> | --pr <n|url> | --branch <name>]
                                          record a task in this supervisor's home and create its worktree, with
                                          its ports, the files .worktreeinclude names and the manifest's
                                          worktree.setup running in the background
@@ -69,8 +70,8 @@ export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<te
                                          (--browser: its worker gets the browser MCP servers even where the
                                          repo's test manifest shows nothing a browser could test; --harness: the
                                          agent CLI its workers run on, else ROLLCALL_WORKER_HARNESS, else claude;
-                                         --account: the Claude account its Claude workers run on, a (the default
-                                         config) or b (~/.claude-b, a second plan; any ~/.claude-<x> works);
+                                         --account: the Claude account its Claude workers run on, main (the default
+                                         config) or spare (~/.claude-b, a second plan, for overflow);
                                          --model and --effort: its workers run on these instead of the harness's own)
   rollcall task list [--all] [--json]    this supervisor's open tasks (--all: finished ones too)
   rollcall task show <id|here> [--json]  one task: the owner's words, notes, sessions, output
@@ -101,7 +102,7 @@ export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<te
   rollcall task move <id> --to <home>       hand a task to another supervisor (its worker stops; resume it there)
   rollcall task move <id> --harness <h>     run the task on the other harness (claude, codex): a fresh worker there
                                          carries on from the task's record, as at a handoff
-  rollcall task move <id> --account <a|b>   run its Claude workers on the other Claude account, the same way
+  rollcall task move <id> --account <main|spare>   run its Claude workers on the other Claude account, the same way
   rollcall task comment <id|here> <file>:<line>[-<end>] "<text>" | -
                                          the owner's review comment on a line (or lines) of the task's
                                          worktree; it waits until sent
@@ -267,8 +268,8 @@ async function create(args, ctx) {
   const harness = harnessArg === undefined ? defaultHarness() : harnessName(harnessArg);
   if (!harness) ctx.fail(`--harness is one of ${NAMES.join(", ")}`);
   const account = accountArg === undefined ? DEFAULT_ACCOUNT : accountName(accountArg);
-  if (!account) ctx.fail("--account is a or b (any ~/.claude-<x> config folder: x)");
-  { const ready = accountReady(account); if (!ready.ok) ctx.fail(`--account ${account}: ${ready.err}`); }
+  if (!account) ctx.fail("--account is main or spare");
+  if (account !== DEFAULT_ACCOUNT) { const ready = accountGate(account, claudeBin()); if (!ready.ok) ctx.fail(`--account ${account}: ${ready.err}`); }
   if (model !== undefined && !HARNESSES[harness].models.ok(model)) ctx.fail(harness === "codex" ? `--model on Codex is a Codex model id, like gpt-5.6-terra` : `--model is a model alias or id, like opus, sonnet, opus[1m] or claude-opus-5-5`);
   if (effort !== undefined && !effortOk(effort, harness)) ctx.fail(`--effort${harness === "codex" ? " on Codex" : ""} is one of ${effortsOf(harness).join(", ")}`);
   if (adopt !== undefined && noWorktree) ctx.fail("--worktree and --no-worktree: pick one");
@@ -907,15 +908,15 @@ function moveHarness(t0, name, ctx) {
 }
 
 /**
- * `task move <id> --account <a|b>`: its Claude workers run on the other Claude account from now on, a fresh one
+ * `task move <id> --account <main|spare>`: its Claude workers run on the other Claude account from now on, a fresh one
  * now if it has a worker (a session lives in one account's config folder, so it cannot be resumed in another).
  */
 function moveAccount(t0, name, ctx) {
   const to = accountName(name);
-  if (!to) ctx.fail("--account is a or b (any ~/.claude-<x> config folder: x)");
-  const title = accountTitle(to) === "Claude" ? "Claude account a" : `${accountTitle(to)}`;
+  if (!to) ctx.fail("--account is main or spare");
+  const title = to === DEFAULT_ACCOUNT ? "Claude main" : accountTitle(to);
   if (accountOf(t0) === to) ctx.fail(`${t0.id} already runs on ${title}`);
-  const ready = accountReady(to);
+  const ready = accountGate(to, claudeBin());
   if (!ready.ok) ctx.fail(`${t0.id} cannot move to ${title}: ${ready.err}`);
   if (holderOf(t0.home)) mayWrite(t0, ctx.whoAmI(), ctx);
   const t = update(t0, ctx, (x) => {

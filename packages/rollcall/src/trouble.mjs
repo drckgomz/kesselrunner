@@ -113,13 +113,13 @@ export const openBlockers = () => store.readTrouble().open;
  * "usage-codex" Codex's, which holds only the tasks that run there.
  */
 export const USAGE_KINDS = ["usage", "usage-codex"];
-/** Another Claude account's limit (`task new --account b`): "usage-claude-b", which holds only its own tasks. */
+/** Another Claude account's limit (`task new --account spare`): "usage-claude-spare", which holds only its own tasks. */
 const OTHER_ACCOUNT = /^usage-claude-([a-z0-9]{1,16})$/;
 export const isUsage = (kind) => USAGE_KINDS.includes(kind) || OTHER_ACCOUNT.test(kind ?? "");
-/** The blocker's name for the owner: NAMES, or "Claude B's usage limit". */
-export const kindName = (kind) => NAMES[kind] ?? (OTHER_ACCOUNT.test(kind ?? "") ? `Claude ${OTHER_ACCOUNT.exec(kind)[1].toUpperCase()}'s usage limit` : kind);
-/** Who a usage blocker stops, for its notices: "Codex", "Claude B", or "" for the default Claude account. */
-const planOf = (kind) => (kind === "usage-codex" ? "Codex" : OTHER_ACCOUNT.test(kind ?? "") ? `Claude ${OTHER_ACCOUNT.exec(kind)[1].toUpperCase()}` : "");
+/** The blocker's name for the owner: NAMES, or "Claude spare's usage limit". */
+export const kindName = (kind) => NAMES[kind] ?? (OTHER_ACCOUNT.test(kind ?? "") ? `Claude ${OTHER_ACCOUNT.exec(kind)[1]}'s usage limit` : kind);
+/** Who a usage blocker stops, for its notices: "Codex", "Claude spare", or "" for the default Claude account. */
+const planOf = (kind) => (kind === "usage-codex" ? "Codex" : OTHER_ACCOUNT.test(kind ?? "") ? `Claude ${OTHER_ACCOUNT.exec(kind)[1]}` : "");
 /** Whether Claude itself is refusing work now: news for a supervisor's model waits for this to end. */
 export const paused = () => !!openBlockers().usage;
 

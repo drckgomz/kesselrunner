@@ -26,6 +26,8 @@ import {
   msgLine, peersOf, settle, short, who, whereOf,
 } from "./session.mjs";
 import * as store from "./store.mjs";
+import { accountName, pinAccount } from "./accounts.mjs";
+import { bin as claudeBin } from "./harness/claude.mjs";
 import { allowAll, answerHeld, awayState, heldView, setAway } from "./away.mjs";
 import { ensureWatcher, holderOf, homeOf, idOf, label, pickName, releaseHome, takeHome, taskEnv, workerState } from "./supervisor.mjs";
 import { isOpen } from "./state.mjs";
@@ -87,6 +89,8 @@ ${RUNTIME_USAGE}
   rollcall inbox                         in a task's worker: print the supervisor's unread messages
   rollcall attach <task> [--print]       show the task's worker (by name or id: luke, t3): its tab, inside
                                          falcon; else a new terminal tab on it (--print: the command only)
+  rollcall account pin <main|spare>      accept the login now behind an account (after a swap you meant); a start on a
+                                         login that is not the pinned one is refused until then
   rollcall usage [--json] [--refresh]    each plan's room: Claude's five-hour and weekly limits, Codex's limits
   rollcall usage report [<range>] [--save <name>] [--json]
                                          where Claude Code spend went: by model, lane, agent, project; context,
@@ -137,6 +141,13 @@ export async function main(argv) {
       case "codex-worker": return await (await import("./codex/worker.mjs")).codexWorker(rest);
       case "_codex-send": return await (await import("./codex/send.mjs")).codexSend(rest);
       case "usage": return await usage(rest);
+      case "account": {
+        const role = accountName(rest[1]);
+        if (rest[0] !== "pin" || !role) return usageError("usage: rollcall account pin <main|spare>");
+        if (!pinAccount(role, claudeBin())) return usageError(`the ${role} account is not logged in`);
+        console.log(`${role}: the login now behind it is the one rollcall starts workers on`);
+        return 0;
+      }
       case "park": return parkCommand(rest);
       case "back": return back(rest);
       case "watch": return store.listHomes().includes(rest[0]) ? await watchHome(rest[0], { once: rest[1] === "--once" }) : usageError("usage: rollcall watch <supervisor> [--once]");
