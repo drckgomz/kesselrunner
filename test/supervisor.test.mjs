@@ -2929,7 +2929,7 @@ function startAll(w, argvs) {
   const real = spawnSync("sh", ["-c", "command -v tmux"], { encoding: "utf8" }).stdout.trim();
   const late = join(w.sb.root, "late-bin");
   write(join(late, "tmux"), `#!/bin/sh
-if [ "$3" = list-windows ] && ps -o args= -p $PPID | grep -q start.mjs; then ${real} "$@"; code=$?; sleep 1; exit $code; fi
+if [ "$3" = list-windows ] && ps -ww -o args= -p $PPID | grep -q start.mjs; then ${real} "$@"; code=$?; sleep 1; exit $code; fi
 exec ${real} "$@"
 `);
   chmodSync(join(late, "tmux"), 0o755);
@@ -3045,14 +3045,14 @@ test("one worker per task: a worker tmux was too slow to list is neither restart
   const slow = join(w.sb.root, "slow-bin");
   const left = join(slow, "left");
   write(join(slow, "tmux"), `#!/bin/sh
-if [ "$3" = list-windows ] && ps -o args= -p $PPID | grep -q start.mjs; then
+if [ "$3" = list-windows ] && ps -ww -o args= -p $PPID | grep -q start.mjs; then
   n=$(cat ${left}); [ "$n" -gt 0 ] && { echo $((n - 1)) > ${left}; exit 1; }
 fi
 exec ${real} "$@"
 `);
   chmodSync(join(slow, "tmux"), 0o755);
   const env = { ...w.sup.env, ROLLCALL_SESSION: w.sup.id, PATH: `${slow}:${w.sup.env.PATH ?? process.env.PATH}` };
-  for (const n of [1, 2]) {
+  for (const n of [1, 2, 3]) {
     write(left, String(n));
     const r = spawnSync(process.execPath, [START, "t1", "--resume", "it looked gone"], { cwd: w.sup.cwd, encoding: "utf8", env });
     assert.equal(r.status, 1, `${n} slow: ${r.stdout}`);
@@ -3085,5 +3085,102 @@ test("one worker per task: a start that died before its session came up does not
   appendFileSync(join(w.sb.home, "_supervisors/alpha/status/t1.jsonl"), `${JSON.stringify({ at: Date.now() + 3600_000, ev: "launch", session: w.task().sessions[0].id })}\n`);
   const r = w.start(["t1", "--resume", "the clock went back"]);
   assert.equal(r.code, 0, r.stderr);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+});
+
+// ---------------------------------------------------------------- the launch watchdog
+
+const addWindows = (w, names, h = "alpha") => { for (const n of names) w.tmux("new-window", "-d", "-t", `=sv-${h}:`, "-n", n, "--", "sleep", "600"); };
+const windowCount = (w, h = "alpha") => w.tmux("list-windows", "-t", `=sv-${h}`, "-F", "#{window_id}").split("\n").length;
+const frozenFeed = (w, h = "alpha") => feed(w, h).filter((x) => /froze/.test(x));
+
+test("watchdog: past 8 windows no worker starts, the owner hears once, nothing is closed, and only unfreeze ends it", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  for (const title of ["second", "third"]) assert.equal(w.sup.cli(["task", "new", title, "--repo", w.sb.main, "--words", title]).code, 0);
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.prompts().length === 1);
+  addWindows(w, ["a", "b", "c", "d", "e", "f", "g"]);
+  look(w);
+  assert.equal(frozenFeed(w).length, 0, "8 windows are within the limit");
+  assert.equal(w.start(["t2"]).code, 0, "and so is the start that makes the ninth");
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+
+  // The start itself notices: no watcher has looked since.
+  const r = w.start(["t3"]);
+  assert.equal(r.code, 6, r.stdout);
+  assert.match(r.stderr, /launches are frozen: it has 9 windows open \(the limit is 8\).*rollcall unfreeze alpha/);
+  look(w);
+  look(w);
+  assert.deepEqual(frozenFeed(w).length, 1, "each look is a watcher of its own, and the owner hears once");
+  assert.match(frozenFeed(w)[0], /^rollcall froze supervisor alpha's launches: it has 9 windows open/);
+  assert.equal(notified(w).filter((x) => /froze/.test(x.text)).length, 1);
+  assert.equal(windowCount(w), 9, "it closes no window");
+  assert.ok(w.claude.runs().every((x) => running(x.pid)), "and ends no worker");
+
+  for (const n of ["a", "b", "c"]) w.tmux("kill-window", "-t", `=sv-alpha:=${n}`);
+  assert.equal(w.start(["t3"]).code, 6, "fewer windows alone do not end it: the owner does");
+  assert.equal(w.sup.cli(["unfreeze", "alpha"], { env: { ROLLCALL_TASK: "alpha:t1" } }).code, 1, "nor does a worker");
+  assert.equal(w.sup.cli(["unfreeze", "alpha"]).code, 0);
+  assert.equal(w.start(["t3"]).code, 0);
+});
+
+test("watchdog: two windows on one task freeze its supervisor's launches, and what rollcall would start waits for unfreeze", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.prompts().length === 1);
+  addWindows(w, ["t1"]);
+  look(w);
+  assert.match(frozenFeed(w)[0] ?? "", /yoda · chat header has 2 workers/);
+  assert.ok(running(w.claude.runs()[0].pid));
+  assert.equal(windowCount(w), 2);
+
+  // The worker dies: the resume rollcall owes it stays queued, and is not spent.
+  w.tmux("kill-session", "-t", "=sv-alpha");
+  const run = watcher(w, { ROLLCALL_STARTING_MS: "100" });
+  t.after(() => run.proc.kill());
+  await until(() => kinds(w).includes("exited"), { timeout: 5000 });
+  await sleep(500);
+  assert.equal(w.claude.runs().length, 1);
+  assert.deepEqual(kinds(w), ["exited"]);
+  assert.equal(w.sup.cli(["unfreeze", "alpha"]).code, 0);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+  assert.equal(frozenFeed(w).length, 1);
+});
+
+test("watchdog: the owner's words for a parked worker wait while launches are frozen, and bring it back after unfreeze", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  appendFileSync(join(w.sb.home, "_supervisors/alpha/status/t1.jsonl"), `${JSON.stringify({ at: Date.now(), ev: "parked" })}\n`);
+  addWindows(w, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+  assert.match(routed(w.sup.prompt("@t1 carry on")), /launches are frozen/);
+  look(w);
+  assert.equal(w.claude.runs().length, 1);
+  w.tmux("kill-window", "-t", "=sv-alpha:=a");
+  assert.equal(w.sup.cli(["unfreeze", "alpha"]).code, 0);
+  look(w);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+  assert.equal(w.claude.runs()[1].argv.at(-1), "carry on");
+});
+
+test("watchdog: two live sessions of one task freeze launches though no window shows them", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.prompts().length === 1);
+  assert.equal(w.start(["t1", "--fresh", "again"]).code, 0);
+  const [a, b] = w.task().sessions.map((s) => w.sb.session(w.wt, { id: s.id }));
+  a.start();
+  look(w);
+  assert.equal(frozenFeed(w).length, 0, "one is a worker");
+  b.start();
+  look(w);
+  assert.match(frozenFeed(w)[0] ?? "", /has 2 workers/);
+});
+
+test("watchdog: a dead supervisor is not relaunched while its launches are frozen; the owner's falcon resume still opens it", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadSupervisor(t);
+  addWindows(w, ["a", "b", "c", "d", "e", "f", "g", "h"], "falcon");
+  for (let i = 0; i < 3; i++) { look(w, { ROLLCALL_RELAUNCH_MINUTE_MS: "1" }, "falcon"); await sleep(50); }
+  assert.equal(w.claude.runs().length, 1);
+  assert.equal(frozenFeed(w, "falcon").length, 1);
+  assert.equal(w.falcon(["resume", "falcon"]).code, 0);
   await until(() => w.claude.runs().length === 2, { timeout: 5000 });
 });

@@ -17,9 +17,13 @@ import { BIN, P, currentSession, isHolding, short } from "./session.mjs";
 import { isOpen, transition } from "./state.mjs";
 import * as store from "./store.mjs";
 import * as tmux from "./tmux.mjs";
-import { openBlocker, resetAt, workedAgain } from "./trouble.mjs";
+import { notify, openBlocker, resetAt, workedAgain } from "./trouble.mjs";
 import { adapter, effortOk, harnessOf, sessionHarness, workerAdapter } from "./harness/index.mjs";
-import { MODES, modelOk } from "./harness/claude.mjs";
+import { MODES, bin as claudeBin, modelOk } from "./harness/claude.mjs";
+import { DEFAULT as DEFAULT_ACCOUNT, accountGate, accountOf, isPinned } from "./accounts.mjs";
+
+/** The usage blocker of the plan task `t` runs on: Codex's, its Claude account's ("usage-claude-spare"), or Claude's. */
+export const usageKind = (t) => (harnessOf(t) === "codex" ? "usage-codex" : accountOf(t) !== DEFAULT_ACCOUNT ? `usage-claude-${accountOf(t)}` : "usage");
 
 /** A worker's environment names its task, so its own `rollcall task ...` commands need no home. */
 export const TASK_ENV = "ROLLCALL_TASK";
@@ -441,16 +445,56 @@ export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BI
  * has two: refused while its worker runs (one it is to `replace` is ended first), while its session runs in a process
  * no window shows, and when something started it after `since` (the start the caller looked at). `wait` gives a worker
  * on its way out time to exit; the watcher never waits, it tries again. Returns { ok, session, err, already (something
- * else started it), held (its session still runs outside its window) }.
+ * else started it), held (it cannot start for now: its session still runs outside its window, or the home's launches
+ * are frozen: checkLaunches), frozen }.
  */
 export function launch(t0, { replace = false, since = null, wait = false, ...how }) {
   const r = store.withWorkerLock(t0.home, t0.id, () => {
+    const frozen = checkLaunches(t0.home);
+    if (frozen) return { ok: false, held: true, frozen: true, err: frozenText(t0.home, frozen) };
     const t = store.readTask(t0.home, t0.id) ?? t0; // the caller's may be from before another start
     const no = occupied(t, { replace, since, wait, pick: how.session });
     return no ? { ok: false, ...no } : openWindow(t, { ...how, keep: !replace });
   });
   return r?.out ?? { ok: false, already: true, err: "another start of its worker is under way" };
 }
+
+// More windows than this in one supervisor's tmux session (its own and parked ones count) means starts have run away.
+const MAX_WINDOWS = 8;
+
+/** What shows that home `h`'s starts ran away, or null: too many windows, or two workers on one task. */
+function runaway(h) {
+  tmux.forget(h);
+  const names = tmux.windowNames(h);
+  if (names.length > MAX_WINDOWS) return `it has ${names.length} windows open (the limit is ${MAX_WINDOWS})`;
+  for (const t of store.listTasks(h)) {
+    // By process: a session and the one that continued it are one worker.
+    const pids = new Set(t.sessions.map((s) => [s.id, s.thread].map(currentSession).find(isHolding)?.pid).filter(Boolean));
+    const n = Math.max(names.filter((x) => x === t.id).length, pids.size);
+    if (n > 1) return `${label(t)} has ${n} workers`;
+  }
+  return null;
+}
+
+/**
+ * The watchdog, asked at each worker's start and at each look of the watcher: home `h`'s freeze, { at, why, told }, or
+ * null. Starts that ran away freeze it; only the owner ends that (`rollcall unfreeze`), since a count that drops for a
+ * moment would let the next one through. It stops starts and nothing else: no worker or window is ended.
+ * shortcut: starts of different tasks in the same instant can each pass the count, the next one is refused; count under the home's lock if that matters.
+ */
+export function checkLaunches(h) {
+  const cur = store.readHomeFile(h, "frozen");
+  if (cur) return cur;
+  const why = runaway(h);
+  if (!why) return null;
+  const frozen = { at: Date.now(), why };
+  // Never over one that was told already, or the owner hears twice.
+  store.withHomeLock(h, () => { if (!store.readHomeFile(h, "frozen")) store.writeHomeFile(h, "frozen", frozen); });
+  ensureWatcher(h); // it tells the owner
+  return frozen;
+}
+
+export const frozenText = (h, frozen) => `launches are frozen: ${frozen.why}. Once the owner has closed what should not be there, \`rollcall unfreeze ${h}\` lets them start again`;
 
 const launchedSince = (t, at) => at != null && (running(store.readStatus(t.home, t.id)).boot?.at ?? 0) > at;
 // How long a worker that was just stopped gets to exit: it runs its SessionEnd hooks first, and those can be slow.
@@ -498,6 +542,17 @@ function openWindow(t, { prompt, resume = false, session: pick = null, mode = nu
   if (last && !last.tmux && !last.endedAt) adapter(last).stopLegacy(last.id);
   model = modelOk(model) ? model : null;
   effort = effortOk(effort, harness) ? effort : null;
+  // A Claude login that is missing, or is not the one pinned for its account, starts nothing: the owner is told, and rollcall never tries the other account.
+  // Main is checked once the owner has pinned it (`rollcall account pin main`); the spare always is.
+  if (harness === "claude" && (accountOf(t) !== DEFAULT_ACCOUNT || isPinned(accountOf(t)))) {
+    const g = accountGate(accountOf(t), claudeBin());
+    if (!g.ok) {
+      // The watcher tries again every tick: the owner hears each refusal once an hour.
+      const told = store.readHomeFile(t.home, `account-told-${t.id}`);
+      if (told?.err !== g.err || Date.now() - told.at > 3600_000) { notify(`${label(t)} did not start`, g.err); store.writeHomeFile(t.home, `account-told-${t.id}`, { err: g.err, at: Date.now() }); }
+      return { ok: false, err: g.err };
+    }
+  }
   const { script, session } = a.writeLaunch(t, { prompt, resume, session: pick, mode, name, model, effort });
   rmSync(dialogFlag(t.home, t.id), { force: true });
   launching(t, prompt, { fresh: session !== last?.id });
@@ -965,7 +1020,7 @@ export function workerHook(h, id, event, p, { recordAsk }) {
       clearFlag();
       ensureWatcher(h);
       // A turn that ended without an error: its plan takes work again, so that plan's usage limit stops holding work.
-      workedAgain(harnessOf(t) === "codex" ? "usage-codex" : "usage");
+      workedAgain(usageKind(t));
       // A worker at the cap does not end its turn before it hands off; once is enough (stop_hook_active: it was told).
       const cap = !p.stop_hook_active && capDue(h, id, p.session_id);
       if (cap && cap.level !== "soft") return JSON.stringify({ decision: "block", reason: capText(t, cap.pct) });
@@ -997,7 +1052,7 @@ export function workerHook(h, id, event, p, { recordAsk }) {
         // Codex says when its limit resets; Claude Code only in its words.
         const until = Number.isFinite(p.resets_at) ? p.resets_at : resetAt(text);
         // Each plan's limit is its own blocker: a Codex limit holds only the tasks that run on Codex.
-        const kind = p.limit === "usage-codex" ? "usage-codex" : "usage";
+        const kind = p.limit === "usage-codex" ? "usage-codex" : usageKind(t);
         openBlocker(kind, { until, text });
         setWait(h, id, { on: kind, until, at: Date.now() });
       }

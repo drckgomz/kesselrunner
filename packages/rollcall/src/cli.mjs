@@ -26,11 +26,13 @@ import {
   msgLine, peersOf, settle, short, who, whereOf,
 } from "./session.mjs";
 import * as store from "./store.mjs";
+import { accountName, pinAccount } from "./accounts.mjs";
+import { bin as claudeBin } from "./harness/claude.mjs";
 import { allowAll, answerHeld, awayState, heldView, setAway } from "./away.mjs";
 import { ensureWatcher, holderOf, homeOf, idOf, label, pickName, releaseHome, takeHome, taskEnv, workerState } from "./supervisor.mjs";
 import { isOpen } from "./state.mjs";
 import { KINDS, closeBlocker, diskRunEnded, notify, lines as troubleLines } from "./trouble.mjs";
-import { USAGE as TASK_USAGE, mergeHold, mergeSeen, skillStamp, taskAt, taskCommand, visibleTasks } from "./task.mjs";
+import { USAGE as TASK_USAGE, folderClash, mergeHold, mergeSeen, skillStamp, splitScopes, taskAt, taskCommand, visibleTasks } from "./task.mjs";
 import { pickPictures } from "./pictures.mjs";
 import * as tmux from "./tmux.mjs";
 
@@ -63,6 +65,8 @@ ${RESULTS_USAGE}
   rollcall remind "<text>" --in <30m|2h|1d>   a line for the owner later, for a step only they can take; bare: what is set
   rollcall blockers [clear <kind>]       what stops work on this Mac or account now (usage, billing, disk, power,
                                          memory), told to the owner once; clear: it is fixed, so what waits goes on
+  rollcall unfreeze <supervisor>         its workers may start again: rollcall froze them when it had over 8 windows
+                                         or two workers on one task. The owner's own: refused inside a worker
   rollcall away [on | off | status]      away mode, for the whole Mac: while on, a worker's permission prompt is
                                          held (refused with a note, so it carries on) and its questions wait on its
                                          task; off lists what was held and what got done. The owner's own: refused
@@ -85,6 +89,8 @@ ${RUNTIME_USAGE}
   rollcall inbox                         in a task's worker: print the supervisor's unread messages
   rollcall attach <task> [--print]       show the task's worker (by name or id: luke, t3): its tab, inside
                                          falcon; else a new terminal tab on it (--print: the command only)
+  rollcall account pin <main|spare>      accept the login now behind an account (after a swap you meant); a start on a
+                                         login that is not the pinned one is refused until then
   rollcall usage [--json] [--refresh]    each plan's room: Claude's five-hour and weekly limits, Codex's limits
   rollcall usage report [<range>] [--save <name>] [--json]
                                          where Claude Code spend went: by model, lane, agent, project; context,
@@ -128,12 +134,20 @@ export async function main(argv) {
       case "gc": return await gc(rest);
       case "clean": return await clean(rest);
       case "blockers": return blockers(rest);
+      case "unfreeze": return unfreeze(rest);
       case "away": return away(rest);
       case "remind": return remind(rest);
       case "_pick-pictures": return await pickPictures(rest);
       case "codex-worker": return await (await import("./codex/worker.mjs")).codexWorker(rest);
       case "_codex-send": return await (await import("./codex/send.mjs")).codexSend(rest);
       case "usage": return await usage(rest);
+      case "account": {
+        const role = accountName(rest[1]);
+        if (rest[0] !== "pin" || !role) return usageError("usage: rollcall account pin <main|spare>");
+        if (!pinAccount(role, claudeBin())) return usageError(`the ${role} account is not logged in`);
+        console.log(`${role}: the login now behind it is the one rollcall starts workers on`);
+        return 0;
+      }
       case "park": return parkCommand(rest);
       case "back": return back(rest);
       case "watch": return store.listHomes().includes(rest[0]) ? await watchHome(rest[0], { once: rest[1] === "--once" }) : usageError("usage: rollcall watch <supervisor> [--once]");
@@ -375,12 +389,15 @@ function status(args) {
 
 function claim(args) {
   // Commas separate scopes, except inside {a,b} braces.
-  const scope = flag(args, "--scope").flatMap((s) => s.split(/,(?![^{]*\})/)).map((s) => s.trim()).filter(Boolean);
+  const scope = flag(args, "--scope").flatMap(splitScopes);
   // Capped here too: the intent also lives on the record, which every peer reads.
   const intent = store.clip(store.oneLine(args.join(" ")));
   if (!intent) fail('usage: rollcall claim "<intent>" [--scope <glob>]...');
   const g = requireSelf();
   const { info, repo } = repoHere();
+  const env = taskEnv();
+  const clash = scope.length && folderClash(scope, repo.key, env ? store.readTask(env.home, env.id) : taskAt(process.cwd()));
+  if (clash) fail(`claim refused: it ${clash}`);
   withRecord(g, info, repo, (rec) => {
     rec.claim = { intent, scope, at: Date.now() };
     rec.lastIntent = intent;
@@ -784,6 +801,20 @@ function remind(args) {
   if (!store.withHomeLock(h, () => store.writeHomeFile(h, "reminders", [...reminders(h), { at, text: store.clip(text, 300) }]))) fail("the supervisor's files are busy; try again");
   ensureWatcher(h);
   say(`rollcall: the owner hears this ${new Date(at).toLocaleString()}: ${store.clip(text, 120)}`);
+  return 0;
+}
+
+/** `rollcall unfreeze <supervisor>`: the owner ends the watchdog's freeze (supervisor.mjs checkLaunches). */
+function unfreeze(args) {
+  const [h] = args;
+  if (!h || args.length > 1) return usageError("usage: rollcall unfreeze <supervisor>");
+  if (taskEnv()) fail("the freeze is the owner's to end: a worker does not");
+  if (!store.listHomes().includes(h)) fail(`no supervisor named ${h}`);
+  const was = store.withHomeLock(h, () => { const x = store.readHomeFile(h, "frozen"); store.writeHomeFile(h, "frozen", null); return x; });
+  if (!was) fail("its files are busy: try again");
+  ensureWatcher(h);
+  store.pokeWatcher(h);
+  say(was.out ? `rollcall: ${h}'s launches go on. If the cause is still there, they freeze again: ${was.out.why}` : `rollcall: ${h}'s launches are not frozen`);
   return 0;
 }
 

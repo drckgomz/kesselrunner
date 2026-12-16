@@ -16,7 +16,7 @@
 //
 // Exit codes: 0 started (or --dry-run printed the brief); 1 usage or a refusal (a worker is already
 // running, the task is finished and was not resumed, no worker to resume); 4 the worker waits on Claude Code's trust prompt
-// for the repo (the message says what the owner does, once per repo).
+// for the repo (the message says what the owner does, once per repo); 6 its supervisor's launches are frozen.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -104,7 +104,7 @@ if (resume !== undefined) {
     ...(w?.legacy ? [`It runs in a tmux window now, and reporting changed: send no messages. Report with \`${rc} task set ${task.id} ...\` alone (the supervisor hears it); AskUserQuestion goes to the owner's picker and their answer comes back typed; a "[rollcall] The supervisor left you a message" line means run \`${rc} inbox\`; a handoff is \`${rc} task handoff ${task.id} --file <file>\`.`] : []),
   ].join(" ");
   const r = launch(task, { prompt: nudge, resume: true, session, wait: true, since: w?.launchedAt, mode, ...workerModel(task) });
-  if (!r.ok) die(`could not resume ${task.id}'s worker: ${r.err}`);
+  if (!r.ok) die(`could not resume ${task.id}'s worker: ${r.err}`, r.frozen ? 6 : 1);
   process.stdout.write(`${task.id}: worker ${r.session.slice(0, 8)} resumed in tmux (${tmux.sessionName(task.home)}, window ${task.id})\n  watch it: rollcall attach ${task.id}\n`);
   if (finished) process.stdout.write(`  ${task.id} stays ${task.state}; its window closes ${Math.round(closeAfterMs() / 60_000)}m after the worker's last turn\n`);
   process.exit(await settled(task));
@@ -129,7 +129,7 @@ const a = adapter(harnessOf(task));
 const ready = a.name === "claude" ? { ok: true } : a.available();
 if (!ready.ok) die(`${task.id} runs on ${a.title}, which cannot start a worker: ${ready.err}`);
 const r = launch(task, { prompt: brief, replace: fresh !== undefined, wait: true, since: w?.launchedAt, mode, name, ...on });
-if (!r.ok) die(`could not start ${task.id}'s worker: ${r.err}`);
+if (!r.ok) die(`could not start ${task.id}'s worker: ${r.err}`, r.frozen ? 6 : 1);
 if (fresh !== undefined) await freshTaken(task);
 const runsOn = [a.name !== "claude" && `on ${a.title}`, a.models.map(on.model), on.effort && `${on.effort} effort`, mode && `${mode} mode`].filter(Boolean).join(", ");
 process.stdout.write(`${task.id}: worker ${r.session.slice(0, 8)} started (${name}) in ${task.worktree}${runsOn ? `, ${runsOn}` : ""}\n  watch it: rollcall attach ${task.id}\n`);
