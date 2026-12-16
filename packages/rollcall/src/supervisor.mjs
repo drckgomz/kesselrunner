@@ -20,7 +20,7 @@ import * as tmux from "./tmux.mjs";
 import { notify, openBlocker, resetAt, workedAgain } from "./trouble.mjs";
 import { adapter, effortOk, harnessOf, sessionHarness, workerAdapter } from "./harness/index.mjs";
 import { MODES, bin as claudeBin, modelOk } from "./harness/claude.mjs";
-import { DEFAULT as DEFAULT_ACCOUNT, accountGate, accountOf } from "./accounts.mjs";
+import { DEFAULT as DEFAULT_ACCOUNT, accountGate, accountOf, isPinned } from "./accounts.mjs";
 
 /** The usage blocker of the plan task `t` runs on: Codex's, its Claude account's ("usage-claude-spare"), or Claude's. */
 export const usageKind = (t) => (harnessOf(t) === "codex" ? "usage-codex" : accountOf(t) !== DEFAULT_ACCOUNT ? `usage-claude-${accountOf(t)}` : "usage");
@@ -543,7 +543,8 @@ function openWindow(t, { prompt, resume = false, session: pick = null, mode = nu
   model = modelOk(model) ? model : null;
   effort = effortOk(effort, harness) ? effort : null;
   // A Claude login that is missing, or is not the one pinned for its account, starts nothing: the owner is told, and rollcall never tries the other account.
-  if (harness === "claude") {
+  // Main is checked once the owner has pinned it (`rollcall account pin main`); the spare always is.
+  if (harness === "claude" && (accountOf(t) !== DEFAULT_ACCOUNT || isPinned(accountOf(t)))) {
     const g = accountGate(accountOf(t), claudeBin());
     if (!g.ok) {
       // The watcher tries again every tick: the owner hears each refusal once an hour.
