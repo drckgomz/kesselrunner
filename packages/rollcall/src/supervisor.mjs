@@ -20,6 +20,10 @@ import * as tmux from "./tmux.mjs";
 import { openBlocker, resetAt, workedAgain } from "./trouble.mjs";
 import { adapter, effortOk, harnessOf, sessionHarness, workerAdapter } from "./harness/index.mjs";
 import { MODES, modelOk } from "./harness/claude.mjs";
+import { DEFAULT as DEFAULT_ACCOUNT, accountOf } from "./accounts.mjs";
+
+/** The usage blocker of the plan task `t` runs on: Codex's, its Claude account's ("usage-claude-b"), or Claude's. */
+const usageKind = (t) => (harnessOf(t) === "codex" ? "usage-codex" : accountOf(t) !== DEFAULT_ACCOUNT ? `usage-claude-${accountOf(t)}` : "usage");
 
 /** A worker's environment names its task, so its own `rollcall task ...` commands need no home. */
 export const TASK_ENV = "ROLLCALL_TASK";
@@ -1005,7 +1009,7 @@ export function workerHook(h, id, event, p, { recordAsk }) {
       clearFlag();
       ensureWatcher(h);
       // A turn that ended without an error: its plan takes work again, so that plan's usage limit stops holding work.
-      workedAgain(harnessOf(t) === "codex" ? "usage-codex" : "usage");
+      workedAgain(usageKind(t));
       // A worker at the cap does not end its turn before it hands off; once is enough (stop_hook_active: it was told).
       const cap = !p.stop_hook_active && capDue(h, id, p.session_id);
       if (cap && cap.level !== "soft") return JSON.stringify({ decision: "block", reason: capText(t, cap.pct) });
@@ -1037,7 +1041,7 @@ export function workerHook(h, id, event, p, { recordAsk }) {
         // Codex says when its limit resets; Claude Code only in its words.
         const until = Number.isFinite(p.resets_at) ? p.resets_at : resetAt(text);
         // Each plan's limit is its own blocker: a Codex limit holds only the tasks that run on Codex.
-        const kind = p.limit === "usage-codex" ? "usage-codex" : "usage";
+        const kind = p.limit === "usage-codex" ? "usage-codex" : usageKind(t);
         openBlocker(kind, { until, text });
         setWait(h, id, { on: kind, until, at: Date.now() });
       }
