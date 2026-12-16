@@ -3147,6 +3147,20 @@ test("watchdog: two windows on one task freeze its supervisor's launches, and wh
   assert.equal(frozenFeed(w).length, 1);
 });
 
+test("watchdog: the owner's words for a parked worker wait while launches are frozen, and bring it back after unfreeze", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  appendFileSync(join(w.sb.home, "_supervisors/alpha/status/t1.jsonl"), `${JSON.stringify({ at: Date.now(), ev: "parked" })}\n`);
+  addWindows(w, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+  assert.match(routed(w.sup.prompt("@t1 carry on")), /launches are frozen/);
+  look(w);
+  assert.equal(w.claude.runs().length, 1);
+  w.tmux("kill-window", "-t", "=sv-alpha:=a");
+  assert.equal(w.sup.cli(["unfreeze", "alpha"]).code, 0);
+  look(w);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+  assert.equal(w.claude.runs()[1].argv.at(-1), "carry on");
+});
+
 test("watchdog: two live sessions of one task freeze launches though no window shows them", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
   const w = world(t);
   assert.equal(w.start(["t1"]).code, 0);
