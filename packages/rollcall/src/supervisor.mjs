@@ -434,13 +434,18 @@ export const noBrowser = () => Object.fromEntries(BROWSER_PLUGINS.map((p) => [p,
 /** rollcall's status line, refreshed every `seconds` besides on each new message (settings merge key by key, so the user's 5 s goes unless replaced). */
 export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BIN)} statusline`, refreshInterval: seconds });
 
+/** The session a start resumes (the one `pick` names, else the last), or null for a new one. */
+const resumed = (t, resume, pick) => { const last = t.sessions?.at(-1); return resume && last ? t.sessions.find((s) => s.id === (pick ?? last.id)) ?? last : null; };
+/** The harness a start runs on: a resumed session's own, else the task's. */
+export const launchHarness = (t, resume, pick) => { const s = resumed(t, resume, pick); return s ? sessionHarness(s) : harnessOf(t); };
+
 /**
  * An error text when a Claude login is missing, or is not the one pinned for its account, else null: such a start
  * begins nothing, the owner is told, and rollcall never tries the other account. Asked before anything of the running
  * worker is ended. Main is checked once the owner has pinned it (`rollcall account pin main`); the spare always is.
  */
-function loginRefusal(t) {
-  if (harnessOf(t) !== "claude" || (accountOf(t) === DEFAULT_ACCOUNT && !isPinned(accountOf(t)))) return null;
+function loginRefusal(t, harness) {
+  if (harness !== "claude" || (accountOf(t) === DEFAULT_ACCOUNT && !isPinned(accountOf(t)))) return null;
   const g = accountGate(accountOf(t), claudeBin());
   if (g.ok) return null;
   // The watcher tries again every tick: the owner hears each refusal once an hour.
@@ -465,7 +470,7 @@ function loginRefusal(t) {
 export function launch(t0, { replace = false, since = null, wait = false, ...how }) {
   const r = store.withWorkerLock(t0.home, t0.id, () => {
     const t = store.readTask(t0.home, t0.id) ?? t0; // the caller's may be from before another start
-    const err = loginRefusal(t);
+    const err = loginRefusal(t, launchHarness(t, how.resume, how.session));
     if (err) return { ok: false, err };
     const no = occupied(t, { replace, since, wait, pick: how.session });
     return no ? { ok: false, ...no } : openWindow(t, { ...how, keep: !replace });
@@ -512,8 +517,8 @@ function openWindow(t, { prompt, resume = false, session: pick = null, mode = nu
   if (t.archived) return { ok: false, err: `${t.id} is archived: rollcall task restore ${t.id} brings back its worktree and its worker` };
   if (resume) { const r = restoreWorktree(t); if (!r.ok) return r; }
   const last = t.sessions?.at(-1);
-  const again = resume && last ? t.sessions.find((s) => s.id === (pick ?? last.id)) ?? last : null;
-  const harness = again ? sessionHarness(again) : harnessOf(t);
+  const again = resumed(t, resume, pick);
+  const harness = launchHarness(t, resume, pick);
   const a = adapter(harness);
   // A v2 worker is a background session the daemon may still run: stopped first, so one conversation has one process.
   if (last && !last.tmux && !last.endedAt) adapter(last).stopLegacy(last.id);
@@ -613,7 +618,10 @@ export function park(t, w, now = Date.now()) {
     // the files written now would start it the old way (a fix to its command line would not reach it).
     // (The variables the launch script bakes in go along: the pane has them only once that script runs, and
     // without them the files written now would differ from the ones written at park.)
-    `${LAUNCH_ENV.filter((k) => process.env[k]).map((k) => `${k}=${q(process.env[k])} `).join("")}${q(process.execPath)} ${q(BIN)} worker-launch ${q(t.home)} ${q(t.id)} 2>/dev/null`,
+    // Exit 3: its login is not the pinned one. The tab says why and stays parked: neither script is sourced until Enter finds it right.
+    `relaunch() { ${LAUNCH_ENV.filter((k) => process.env[k]).map((k) => `${k}=${q(process.env[k])} `).join("")}${q(process.execPath)} ${q(BIN)} worker-launch ${q(t.home)} ${q(t.id)} 2>/dev/null; }`,
+    "relaunch",
+    'while [ $? -eq 3 ]; do printf "\\n  Press Enter to try again.\\n"; read -r _ || exit 0; relaunch; done',
     `. ${q(script)}`,
   ];
   writeFileSync(parked, `${lines.join("\n")}\n`);
@@ -636,6 +644,8 @@ export function relaunchFiles(h, id) {
     const t = store.readTask(h, id);
     const w = t ? workerState(t) : null;
     if (!w || w.legacy) return false;
+    const err = loginRefusal(t, launchHarness(t, true, w.session));
+    if (err) return { refused: err };
     const g = currentSession(w.session);
     if (isHolding(g)) gone(g); // parked just now, and still in its exit hooks
     workerAdapter(t).writeLaunch(t, { resume: true, mode: w.mode, model: w.model, effort: w.effort });

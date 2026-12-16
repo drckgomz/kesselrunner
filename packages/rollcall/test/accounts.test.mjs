@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { accountDir, accountGate, accountName, accountOf, accountOfEnv, accountTitle } from "../src/accounts.mjs";
 import { writeLaunch } from "../src/harness/claude.mjs";
 import { isUsage, kindName } from "../src/trouble.mjs";
-import { usageKind } from "../src/supervisor.mjs";
+import { launchHarness, usageKind } from "../src/supervisor.mjs";
 import { recordClaude, usageLine, usageOf } from "../src/usage.mjs";
 
 const temp = (t, prefix) => {
@@ -95,4 +95,12 @@ test("a start is refused, never redirected, when a login is missing or is not th
   assert.match(accountGate("spare", fake).err, /could not be read/);
   rmSync(join(home, "accounts.json"));
   assert.deepEqual(accountGate("main", fake), { ok: true });
+});
+
+test("a start's harness is the resumed session's own, in both directions", () => {
+  const sessions = [{ id: "c1" }, { id: "x1", harness: "codex" }];
+  assert.equal(launchHarness({ harness: "codex", sessions }, true, "c1"), "claude");
+  assert.equal(launchHarness({ harness: "claude", sessions }, true, "x1"), "codex");
+  assert.equal(launchHarness({ harness: "codex", sessions }, false), "codex");
+  assert.equal(launchHarness({ sessions }, true), "codex"); // the last session
 });
