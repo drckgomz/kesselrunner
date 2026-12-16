@@ -761,6 +761,38 @@ test("moving a task's Claude account leaves a Codex usage wait alone", { skip: !
   assert.deepEqual(w.task().wait, wait);
 });
 
+// A task on the spare account whose pinned login (org-1) was swapped (org-2), and a way to put it right.
+function swappedSpare(w, extra = {}) {
+  const file = join(w.sb.home, "_supervisors/alpha/tasks/t1.json");
+  write(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), account: "spare", ...extra }));
+  write(join(w.sb.home, "accounts.json"), JSON.stringify({ spare: "org-1" }));
+  const login = (orgId) => write(join(w.sb.root, "fake-auth"), JSON.stringify({ loggedIn: true, orgId }));
+  login("org-2");
+  return login;
+}
+
+test("Enter in a parked tab on a swapped login starts nothing and the tab stays parked; once it is right again Enter brings the worker back", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  appendFileSync(join(w.sb.home, "_supervisors/alpha/status/t1.jsonl"), `${JSON.stringify({ at: Date.now(), ev: "parked" })}\n`);
+  const login = swappedSpare(w);
+  const refused = w.sup.cli(["worker-launch", "alpha", "t1"]);
+  assert.equal(refused.code, 3);
+  assert.match(refused.stdout, /another account/);
+  assert.equal(w.task().worker.booting, false);
+  login("org-1");
+  assert.equal(w.sup.cli(["worker-launch", "alpha", "t1"]).code, 0);
+  assert.equal(w.task().worker.booting, true);
+});
+
+test("resuming an earlier Claude session on a Codex task checks the Claude login too", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  swappedSpare(w, { harness: "codex" });
+  const r = w.start(["t1", "--resume", "carry on"]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr + r.stdout, /another account/);
+  assert.equal(w.claude.runs().length, 1, "no Claude resumed");
+});
+
 test("a worker's AskUserQuestion becomes the task's question, and the supervisor hears it with the picker to open", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
   const w = world(t);
   assert.equal(w.start(["t1"]).code, 0);
