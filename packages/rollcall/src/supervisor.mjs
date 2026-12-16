@@ -435,6 +435,21 @@ export const noBrowser = () => Object.fromEntries(BROWSER_PLUGINS.map((p) => [p,
 export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BIN)} statusline`, refreshInterval: seconds });
 
 /**
+ * An error text when a Claude login is missing, or is not the one pinned for its account, else null: such a start
+ * begins nothing, the owner is told, and rollcall never tries the other account. Asked before anything of the running
+ * worker is ended. Main is checked once the owner has pinned it (`rollcall account pin main`); the spare always is.
+ */
+function loginRefusal(t) {
+  if (harnessOf(t) !== "claude" || (accountOf(t) === DEFAULT_ACCOUNT && !isPinned(accountOf(t)))) return null;
+  const g = accountGate(accountOf(t), claudeBin());
+  if (g.ok) return null;
+  // The watcher tries again every tick: the owner hears each refusal once an hour.
+  const told = store.readHomeFile(t.home, `account-told-${t.id}`);
+  if (told?.err !== g.err || Date.now() - told.at > 3600_000) { notify(`${label(t)} did not start`, g.err); store.writeHomeFile(t.home, `account-told-${t.id}`, { err: g.err, at: Date.now() }); }
+  return g.err;
+}
+
+/**
  * Starts the task's worker in its tmux window on the task's harness (harness/): a new session, with `prompt` as its
  * first prompt (the brief), or with `resume` its last session again, or the earlier one `session` names (with
  * `prompt` as the owner's words or a nudge), each on the harness it ran on. A resumed worker whose worktree gc removed
@@ -450,6 +465,8 @@ export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BI
 export function launch(t0, { replace = false, since = null, wait = false, ...how }) {
   const r = store.withWorkerLock(t0.home, t0.id, () => {
     const t = store.readTask(t0.home, t0.id) ?? t0; // the caller's may be from before another start
+    const err = loginRefusal(t);
+    if (err) return { ok: false, err };
     const no = occupied(t, { replace, since, wait, pick: how.session });
     return no ? { ok: false, ...no } : openWindow(t, { ...how, keep: !replace });
   });
@@ -502,17 +519,6 @@ function openWindow(t, { prompt, resume = false, session: pick = null, mode = nu
   if (last && !last.tmux && !last.endedAt) adapter(last).stopLegacy(last.id);
   model = modelOk(model) ? model : null;
   effort = effortOk(effort, harness) ? effort : null;
-  // A Claude login that is missing, or is not the one pinned for its account, starts nothing: the owner is told, and rollcall never tries the other account.
-  // Main is checked once the owner has pinned it (`rollcall account pin main`); the spare always is.
-  if (harness === "claude" && (accountOf(t) !== DEFAULT_ACCOUNT || isPinned(accountOf(t)))) {
-    const g = accountGate(accountOf(t), claudeBin());
-    if (!g.ok) {
-      // The watcher tries again every tick: the owner hears each refusal once an hour.
-      const told = store.readHomeFile(t.home, `account-told-${t.id}`);
-      if (told?.err !== g.err || Date.now() - told.at > 3600_000) { notify(`${label(t)} did not start`, g.err); store.writeHomeFile(t.home, `account-told-${t.id}`, { err: g.err, at: Date.now() }); }
-      return { ok: false, err: g.err };
-    }
-  }
   const { script, session } = a.writeLaunch(t, { prompt, resume, session: pick, mode, name, model, effort });
   rmSync(dialogFlag(t.home, t.id), { force: true });
   launching(t, prompt, { fresh: session !== last?.id });
