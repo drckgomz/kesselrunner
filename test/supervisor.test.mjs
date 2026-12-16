@@ -55,6 +55,8 @@ const args = process.argv.slice(2);
 const LOG = ${JSON.stringify(log)};
 const log = (o) => fs.appendFileSync(LOG, JSON.stringify(o) + "\\n");
 const ROOT = ${JSON.stringify(sb.root)};
+// claude auth status: the login a test sets in fake-auth (a JSON line), and no run of a worker.
+if (args[0] === "auth") { try { process.stdout.write(fs.readFileSync(ROOT + "/fake-auth", "utf8")); } catch {} process.exit(0); }
 const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
 const sid = opt("--session-id") ?? opt("--resume");
 // A supervisor falcon starts gets settings with no hooks of its own.
@@ -728,6 +730,24 @@ test("a dead worker resumes in its window with the owner's words as its prompt, 
   assert.equal(fresh.code, 0, fresh.stderr);
   assert.equal(w.task().sessions.length, 2);
   assert.match(w.claude.runs().at(-1).argv.at(-1), /## Where the last worker left it\n\nYou replace an earlier worker on this task \(context full\)/);
+});
+
+test("a fresh start on a swapped login is refused before the running worker is touched", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  const login = (orgId) => writeFileSync(join(w.sb.root, "fake-auth"), JSON.stringify({ loggedIn: true, orgId }));
+  login("org-1");
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.runs().length === 1);
+  const moved = w.sup.cli(["task", "move", "t1", "--account", "spare"]); // pins org-1
+  assert.equal(moved.code, 0, moved.stderr);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+  login("org-2"); // the folder's login was swapped
+  const r = w.start(["t1", "--fresh", "context full"]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr + r.stdout, /another account/);
+  assert.equal(w.claude.runs().length, 2, "no third worker");
+  assert.equal(w.task().worker.window, true, "the running worker's window is still there");
+  assert.doesNotThrow(() => process.kill(w.claude.runs()[1].pid, 0), "and its process still runs");
 });
 
 test("a worker's AskUserQuestion becomes the task's question, and the supervisor hears it with the picker to open", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
