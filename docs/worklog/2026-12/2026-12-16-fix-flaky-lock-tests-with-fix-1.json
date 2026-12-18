@@ -1,0 +1,1 @@
+{"date":"2026-12-16","project":"kesselrunner","summary":"The two decisions-list tests no longer fail now and then: they seed the old lists before the session starts, so a stray /tmp/.git cannot make the start hook build an empty list first.","pr":3,"why":"5 of 40 runs failed after the supervisor-lock fix; the lock code was not the cause."}
