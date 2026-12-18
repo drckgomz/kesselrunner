@@ -29,7 +29,7 @@ import { P, cli } from "./session.mjs";
 import { isOpen } from "./state.mjs";
 import * as trouble from "./trouble.mjs";
 import {
-  HANDOFF, closesAt, closing, colorOf, ensureWatcher, freshDue, freshPrOn, freshUndo, holderOf, homeOf, label, markCap, markFresh, nameOf, park, parkDue, pump, running, setWait, startingMs, taggedQuestions, taskEnv,
+  HANDOFF, checkLaunches, closesAt, closing, colorOf, ensureWatcher, freshDue, freshPrOn, freshUndo, frozenText, holderOf, homeOf, label, markCap, markFresh, nameOf, park, parkDue, pump, running, setWait, startingMs, taggedQuestions, taskEnv,
   taskOfQuestion, unpark, watcherEnv, whereCurrent, workerState,
 } from "./supervisor.mjs";
 import { headOf, unlanded } from "./gc.mjs";
@@ -213,10 +213,10 @@ export function statusline(p, now = Date.now()) {
   if (tmux.inside() && windows?.has(h)) {
     // Inside falcon: no second task list under the prompt.
     const tabless = chips.filter((c) => isOpen(c.t) && !windows.has(c.t.id)).map((c) => c.text);
-    return [[hears && `\x1b[2m${hears}\x1b[0m`, behind, owed, ...tabless].filter(Boolean).join(" "), ...meter(now), ...blocked(now), ...feed].filter(Boolean).join("\n");
+    return [[hears && `\x1b[2m${hears}\x1b[0m`, behind, owed, ...tabless].filter(Boolean).join(" "), ...meter(now), ...blocked(h, now), ...feed].filter(Boolean).join("\n");
   }
   const head = `\x1b[2msupervisor ${h}${hears ? ` · ${hears}` : ""}${tasks.length ? "" : " · no open tasks"}\x1b[0m`;
-  return [[head, behind, owed, ...chips.map((c) => c.text)].filter(Boolean).join(" "), ...meter(now), ...blocked(now), ...feed].join("\n");
+  return [[head, behind, owed, ...chips.map((c) => c.text)].filter(Boolean).join(" "), ...meter(now), ...blocked(h, now), ...feed].join("\n");
 }
 
 /** Each plan's room (usage.mjs), dim, and yellow once one nears its limit; nothing when no reading is fresh. */
@@ -227,7 +227,10 @@ function meter(now) {
 }
 
 /** What stops work now, in the status line of every supervisor, so a notification missed is still in plain sight. */
-const blocked = (now) => trouble.lines(now).map((l) => `\x1b[33m${l}\x1b[0m`);
+const blocked = (h, now) => {
+  const frozen = store.readHomeFile(h, "frozen");
+  return [...(frozen ? [`launches frozen: ${frozen.why}. rollcall unfreeze ${h}`] : []), ...trouble.lines(now)].map((l) => `\x1b[33m${l}\x1b[0m`);
+};
 
 /**
  * How home `h`'s tasks look now, for the status line and the watcher: { to (who hears the next line), tasks
@@ -461,7 +464,8 @@ export function tick(h, now = Date.now()) {
   alertOwner(h, views.filter((v) => isOpen(v.t)), now);
   try { keepAwake(h, views, now); } catch {}
   try { trouble.look(now); } catch {}
-  try { settleWaits(h, views, now); } catch {}
+  // A wait that ends brings its worker back: it stays open while nothing can start.
+  if (!store.readHomeFile(h, "frozen")) try { settleWaits(h, views, now); } catch {}
   try { followSpotlights(h); } catch {}
   try { remindOwner(h, now); } catch {}
   drawTabs(h, now);
@@ -783,6 +787,7 @@ function runStep(h, t, e, step) {
     if (ended) return;
     ended = true;
     steps.delete(t.id);
+    if (code === 6) return; // launches froze: it stays queued until the owner ends that
     store.ackWakes(h, [e.name]);
     // Exit 4: it waits on Claude Code's trust prompt, which the owner answers in its window.
     if (code === 0) told(h, t, step.line);
@@ -1117,6 +1122,8 @@ const heldTold = new Set();
  */
 export function heldWhy(h, s, now) {
   if (trouble.paused()) return "rollcall holds it while Claude's usage limit is open. If Claude works again, `rollcall blockers clear usage` lets it through";
+  const frozen = s.at === "parked" || s.at === "crashed" ? store.readHomeFile(h, "frozen") : null;
+  if (frozen) return frozenText(h, frozen);
   if (s.at === "starting" && !isStarting(h)) return "its supervisor's tab is open but has not started: answer what it asks there (a trust or login prompt)";
   if (s.at === "terminal") return "its supervisor runs outside falcon, so it goes in with your next line to that supervisor";
   if (s.at === "idle" && now - tmux.lastUsed(h, h) >= keyQuietMs() && tmux.draft(h, h)) return "words left in the supervisor's prompt box keep rollcall from typing. Send or clear them";
@@ -1138,7 +1145,7 @@ function heldNotice(h, s, news, now) {
 function deliver(h, s, news, now) {
   // Past a usage limit a model turn would end at once on the same error: the news stays queued until it is over.
   if (trouble.paused()) return;
-  if (s.at === "parked" || s.at === "crashed") { bringBack(h, news, s.at, now); return; }
+  if (s.at === "parked" || s.at === "crashed") { if (!store.readHomeFile(h, "frozen")) bringBack(h, news, s.at, now); return; }
   if (s.at !== "idle" || !clearToType(h, now)) return;
   if (lost.misses >= MAX_MISSES && (store.readHomeFile(h, "turn")?.at ?? 0) <= lost.at) return;
   const taken = takeNews(h, s.holder.id, news, now);
@@ -1155,11 +1162,12 @@ function drain(h, s, now) {
   const news = [];
   const gone = [];
   const heard = new Set();
+  const frozen = !!store.readHomeFile(h, "frozen");
   for (const e of queued) {
     const t = store.readTask(h, e.task);
     if (!t) gone.push(e.name);
     else if (STEPS.has(e.kind)) {
-      if (steps.has(t.id)) continue;
+      if (frozen || steps.has(t.id)) continue;
       const step = stepFor(h, e, t, now);
       if (step === "wait") continue;
       if (step) runStep(h, t, e, step);
@@ -1175,13 +1183,30 @@ function drain(h, s, now) {
   if (news.length) { heldNotice(h, s, news, now); deliver(h, s, news, now); }
 }
 
+/** Tells the owner once that home `h`'s launches are frozen (supervisor.mjs checkLaunches). */
+function tellFrozen(h) {
+  const frozen = checkLaunches(h);
+  if (!frozen || frozen.told) return;
+  // Under the lock, so of two watchers that overlap only one tells the owner.
+  const first = store.withHomeLock(h, () => {
+    const x = store.readHomeFile(h, "frozen");
+    if (!x || x.told) return false;
+    store.writeHomeFile(h, "frozen", { ...x, told: true });
+    return true;
+  });
+  if (!first?.out) return;
+  const text = `rollcall froze supervisor ${h}'s launches: ${frozen.why}. What runs carries on. Close what should not be there, then run rollcall unfreeze ${h}.`;
+  told(h, null, text, { sound: true });
+  tmux.announce(text);
+}
+
 /**
  * A supervisor past its context mark hands over to a fresh session on the same home, picker or not: its task
  * records hold what the new one needs, and a question left open is asked again (reclaim). Only between
  * turns or under a picker, in falcon's window, while the owner is not using it. Returns whether it did.
  */
 function handOver(h, s, now) {
-  if (!s.holder || !(s.at === "idle" || s.picker)) return false;
+  if (!s.holder || !(s.at === "idle" || s.picker) || store.readHomeFile(h, "frozen")) return false;
   const pct = contextOf(h, s.holder.id);
   if (!Number.isFinite(pct) || pct < supervisorMark()) return false;
   tmux.forget(h);
@@ -1266,7 +1291,7 @@ function typeWaiting(h, now) {
       else told(h, t, `${label(t)}: ${what} did not reach its worker after three tries. ${where}, and rollcall tries again once the worker moves. Look in ${nameOf(t.id)}'s tab.`, { sound: true });
     }
     const w = workerState(t, now);
-    if ((waiting(h, id).length && (w?.alive || (w?.parked && isOpen(t)))) || typedWaiting(h, id).length) soon = true;
+    if ((waiting(h, id).length && (w?.alive || (w?.parked && isOpen(t) && !store.readHomeFile(h, "frozen")))) || typedWaiting(h, id).length) soon = true;
   }
   return soon;
 }
@@ -1335,6 +1360,7 @@ export async function watchHome(h, { once = false } = {}) {
       const now = Date.now();
       const looked = now >= due;
       if (looked) {
+        try { tellFrozen(h); } catch {}
         try { tick(h, now); } catch {}
         due = now + pollMs();
       }

@@ -441,16 +441,56 @@ export const statusLine = (seconds) => ({ type: "command", command: `node ${q(BI
  * has two: refused while its worker runs (one it is to `replace` is ended first), while its session runs in a process
  * no window shows, and when something started it after `since` (the start the caller looked at). `wait` gives a worker
  * on its way out time to exit; the watcher never waits, it tries again. Returns { ok, session, err, already (something
- * else started it), held (its session still runs outside its window) }.
+ * else started it), held (it cannot start for now: its session still runs outside its window, or the home's launches
+ * are frozen: checkLaunches), frozen }.
  */
 export function launch(t0, { replace = false, since = null, wait = false, ...how }) {
   const r = store.withWorkerLock(t0.home, t0.id, () => {
+    const frozen = checkLaunches(t0.home);
+    if (frozen) return { ok: false, held: true, frozen: true, err: frozenText(t0.home, frozen) };
     const t = store.readTask(t0.home, t0.id) ?? t0; // the caller's may be from before another start
     const no = occupied(t, { replace, since, wait, pick: how.session });
     return no ? { ok: false, ...no } : openWindow(t, { ...how, keep: !replace });
   });
   return r?.out ?? { ok: false, already: true, err: "another start of its worker is under way" };
 }
+
+// More windows than this in one supervisor's tmux session (its own and parked ones count) means starts have run away.
+const MAX_WINDOWS = 8;
+
+/** What shows that home `h`'s starts ran away, or null: too many windows, or two workers on one task. */
+function runaway(h) {
+  tmux.forget(h);
+  const names = tmux.windowNames(h);
+  if (names.length > MAX_WINDOWS) return `it has ${names.length} windows open (the limit is ${MAX_WINDOWS})`;
+  for (const t of store.listTasks(h)) {
+    // By process: a session and the one that continued it are one worker.
+    const pids = new Set(t.sessions.map((s) => [s.id, s.thread].map(currentSession).find(isHolding)?.pid).filter(Boolean));
+    const n = Math.max(names.filter((x) => x === t.id).length, pids.size);
+    if (n > 1) return `${label(t)} has ${n} workers`;
+  }
+  return null;
+}
+
+/**
+ * The watchdog, asked at each worker's start and at each look of the watcher: home `h`'s freeze, { at, why, told }, or
+ * null. Starts that ran away freeze it; only the owner ends that (`rollcall unfreeze`), since a count that drops for a
+ * moment would let the next one through. It stops starts and nothing else: no worker or window is ended.
+ * shortcut: starts of different tasks in the same instant can each pass the count, the next one is refused; count under the home's lock if that matters.
+ */
+export function checkLaunches(h) {
+  const cur = store.readHomeFile(h, "frozen");
+  if (cur) return cur;
+  const why = runaway(h);
+  if (!why) return null;
+  const frozen = { at: Date.now(), why };
+  // Never over one that was told already, or the owner hears twice.
+  store.withHomeLock(h, () => { if (!store.readHomeFile(h, "frozen")) store.writeHomeFile(h, "frozen", frozen); });
+  ensureWatcher(h); // it tells the owner
+  return frozen;
+}
+
+export const frozenText = (h, frozen) => `launches are frozen: ${frozen.why}. Once the owner has closed what should not be there, \`rollcall unfreeze ${h}\` lets them start again`;
 
 const launchedSince = (t, at) => at != null && (running(store.readStatus(t.home, t.id)).boot?.at ?? 0) > at;
 // How long a worker that was just stopped gets to exit: it runs its SessionEnd hooks first, and those can be slow.
