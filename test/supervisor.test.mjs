@@ -55,6 +55,8 @@ const args = process.argv.slice(2);
 const LOG = ${JSON.stringify(log)};
 const log = (o) => fs.appendFileSync(LOG, JSON.stringify(o) + "\\n");
 const ROOT = ${JSON.stringify(sb.root)};
+// claude auth status: the login a test sets in fake-auth (a JSON line), and no run of a worker.
+if (args[0] === "auth") { try { process.stdout.write(fs.readFileSync(ROOT + "/fake-auth", "utf8")); } catch {} process.exit(0); }
 const opt = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined; };
 const sid = opt("--session-id") ?? opt("--resume");
 // A supervisor falcon starts gets settings with no hooks of its own.
@@ -728,6 +730,67 @@ test("a dead worker resumes in its window with the owner's words as its prompt, 
   assert.equal(fresh.code, 0, fresh.stderr);
   assert.equal(w.task().sessions.length, 2);
   assert.match(w.claude.runs().at(-1).argv.at(-1), /## Where the last worker left it\n\nYou replace an earlier worker on this task \(context full\)/);
+});
+
+test("a fresh start on a swapped login is refused before the running worker is touched", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  const login = (orgId) => writeFileSync(join(w.sb.root, "fake-auth"), JSON.stringify({ loggedIn: true, orgId }));
+  login("org-1");
+  assert.equal(w.start(["t1"]).code, 0);
+  await until(() => w.claude.runs().length === 1);
+  const moved = w.sup.cli(["task", "move", "t1", "--account", "spare"]); // pins org-1
+  assert.equal(moved.code, 0, moved.stderr);
+  await until(() => w.claude.runs().length === 2, { timeout: 5000 });
+  login("org-2"); // the folder's login was swapped
+  const r = w.start(["t1", "--fresh", "context full"]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr + r.stdout, /another account/);
+  assert.equal(w.claude.runs().length, 2, "no third worker");
+  assert.equal(w.task().worker.window, true, "the running worker's window is still there");
+  assert.doesNotThrow(() => process.kill(w.claude.runs()[1].pid, 0), "and its process still runs");
+});
+
+test("moving a task's Claude account leaves a Codex usage wait alone", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = world(t);
+  writeFileSync(join(w.sb.root, "fake-auth"), JSON.stringify({ loggedIn: true, orgId: "org-1" }));
+  const file = join(w.sb.home, "_supervisors/alpha/tasks/t1.json");
+  const task = JSON.parse(readFileSync(file, "utf8"));
+  const wait = { on: "usage-codex", until: Date.now() + 3600_000, at: Date.now() };
+  write(file, JSON.stringify({ ...task, harness: "codex", wait }));
+  assert.equal(w.sup.cli(["task", "move", "t1", "--account", "spare"]).code, 0);
+  assert.deepEqual(w.task().wait, wait);
+});
+
+// A task on the spare account whose pinned login (org-1) was swapped (org-2), and a way to put it right.
+function swappedSpare(w, extra = {}) {
+  const file = join(w.sb.home, "_supervisors/alpha/tasks/t1.json");
+  write(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), account: "spare", ...extra }));
+  write(join(w.sb.home, "accounts.json"), JSON.stringify({ spare: "org-1" }));
+  const login = (orgId) => write(join(w.sb.root, "fake-auth"), JSON.stringify({ loggedIn: true, orgId }));
+  login("org-2");
+  return login;
+}
+
+test("Enter in a parked tab on a swapped login starts nothing and the tab stays parked; once it is right again Enter brings the worker back", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  appendFileSync(join(w.sb.home, "_supervisors/alpha/status/t1.jsonl"), `${JSON.stringify({ at: Date.now(), ev: "parked" })}\n`);
+  const login = swappedSpare(w);
+  const refused = w.sup.cli(["worker-launch", "alpha", "t1"]);
+  assert.equal(refused.code, 3);
+  assert.match(refused.stdout, /another account/);
+  assert.equal(w.task().worker.booting, false);
+  login("org-1");
+  assert.equal(w.sup.cli(["worker-launch", "alpha", "t1"]).code, 0);
+  assert.equal(w.task().worker.booting, true);
+});
+
+test("resuming an earlier Claude session on a Codex task checks the Claude login too", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {
+  const w = await deadWorker(t);
+  swappedSpare(w, { harness: "codex" });
+  const r = w.start(["t1", "--resume", "carry on"]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr + r.stdout, /another account/);
+  assert.equal(w.claude.runs().length, 1, "no Claude resumed");
 });
 
 test("a worker's AskUserQuestion becomes the task's question, and the supervisor hears it with the picker to open", { skip: !HAS_TMUX && "tmux is not installed" }, async (t) => {

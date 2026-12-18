@@ -19,7 +19,9 @@ import { STATES, allowed, isOpen, transition } from "./state.mjs";
 import * as store from "./store.mjs";
 import { WAITABLE, isUsage, openBlocker, openBlockers, waitLabel } from "./trouble.mjs";
 import { HARNESSES, NAMES, defaultHarness, harnessName, harnessOf, workerAdapter } from "./harness/index.mjs";
+import { bin as claudeBin } from "./harness/claude.mjs";
 import { usageLine, usageOf } from "./usage.mjs";
+import { DEFAULT as DEFAULT_ACCOUNT, accountName, accountGate, accountOf, accountTitle } from "./accounts.mjs";
 import { runtimeLines, runtimeOf, spotlightOf } from "./checkout.mjs";
 // The code that changes a checkout's runtime (runtime.mjs, archive.mjs, runtime-cli.mjs) loads only in the commands that
 // use it: every hook imports this module, and each module it loads is time on every tool call.
@@ -51,7 +53,7 @@ const overLimit = (what, text, limit) => (text.length > limit ? `${what} is ${te
 export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<text>" | --words-file <f>] [--note "<text>"]...
                     [--slug <s>] [--type feat|fix|refactor|test|docs] [--kind build|discuss] [--base <ref|task>]
                     [--after <id>]... [--until landed] [--hold] [--ship] [--no-worktree | --no-repo | --worktree <dir>]
-                    [--browser] [--harness claude|codex] [--model <m>] [--effort <e>] [--issue <n|url> | --pr <n|url> | --branch <name>]
+                    [--browser] [--harness claude|codex] [--account <main|spare>] [--model <m>] [--effort <e>] [--issue <n|url> | --pr <n|url> | --branch <name>]
                                          record a task in this supervisor's home and create its worktree, with
                                          its ports, the files .worktreeinclude names and the manifest's
                                          worktree.setup running in the background
@@ -68,6 +70,8 @@ export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<te
                                          (--browser: its worker gets the browser MCP servers even where the
                                          repo's test manifest shows nothing a browser could test; --harness: the
                                          agent CLI its workers run on, else ROLLCALL_WORKER_HARNESS, else claude;
+                                         --account: the Claude account its Claude workers run on, main (the default
+                                         config) or spare (~/.claude-b, a second plan, for overflow);
                                          --model and --effort: its workers run on these instead of the harness's own)
   rollcall task list [--all] [--json]    this supervisor's open tasks (--all: finished ones too)
   rollcall task show <id|here> [--json]  one task: the owner's words, notes, sessions, output
@@ -98,6 +102,7 @@ export const USAGE = `  rollcall task new "<title>" [--repo <dir>] [--words "<te
   rollcall task move <id> --to <home>       hand a task to another supervisor (its worker stops; resume it there)
   rollcall task move <id> --harness <h>     run the task on the other harness (claude, codex): a fresh worker there
                                          carries on from the task's record, as at a handoff
+  rollcall task move <id> --account <main|spare>   run its Claude workers on the other Claude account, the same way
   rollcall task comment <id|here> <file>:<line>[-<end>] "<text>" | -
                                          the owner's review comment on a line (or lines) of the task's
                                          worktree; it waits until sent
@@ -240,6 +245,7 @@ async function create(args, ctx) {
   const [model] = ctx.flag(args, "--model");
   const [effort] = ctx.flag(args, "--effort");
   const [harnessArg] = ctx.flag(args, "--harness");
+  const [accountArg] = ctx.flag(args, "--account");
   const [adopt] = ctx.flag(args, "--worktree");
   const [issueArg] = ctx.flag(args, "--issue");
   const [prArg] = ctx.flag(args, "--pr");
@@ -261,6 +267,9 @@ async function create(args, ctx) {
   if (!KINDS.includes(kind)) ctx.fail(`--kind is one of ${KINDS.join(", ")}`);
   const harness = harnessArg === undefined ? defaultHarness() : harnessName(harnessArg);
   if (!harness) ctx.fail(`--harness is one of ${NAMES.join(", ")}`);
+  const account = accountArg === undefined ? DEFAULT_ACCOUNT : accountName(accountArg);
+  if (!account) ctx.fail("--account is main or spare");
+  if (account !== DEFAULT_ACCOUNT) { const ready = accountGate(account, claudeBin()); if (!ready.ok) ctx.fail(`--account ${account}: ${ready.err}`); }
   if (model !== undefined && !HARNESSES[harness].models.ok(model)) ctx.fail(harness === "codex" ? `--model on Codex is a Codex model id, like gpt-5.6-terra` : `--model is a model alias or id, like opus, sonnet, opus[1m] or claude-opus-5-5`);
   if (effort !== undefined && !effortOk(effort, harness)) ctx.fail(`--effort${harness === "codex" ? " on Codex" : ""} is one of ${effortsOf(harness).join(", ")}`);
   if (adopt !== undefined && noWorktree) ctx.fail("--worktree and --no-worktree: pick one");
@@ -325,7 +334,7 @@ async function create(args, ctx) {
       repo: { key: repo.key, name: repo.name, main }, worktree, branch: branchName, base, baseSha: null,
       words: [...(from?.words ? [{ at: now, text: from.words.slice(0, MAX_WORDS), via: "issue" }] : []), ...(words?.trim() ? [{ at: now, text: words.slice(0, MAX_WORDS) }] : [])],
       notes: notes.filter((x) => x.trim()).map((x) => ({ at: now, by: g ? "supervisor" : "a shell", text: x.trim() })), sessions: [],
-      after, output: null, createdAt: now, ...(from ? { from: from.record, ...(from.pr ? { pr: from.pr } : {}) } : {}), ...(until ? { until } : {}), ...(ship ? { ship: true } : {}), ...(browser ? { browser: true } : {}), ...(hold ? { hold: true } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), harness,
+      after, output: null, createdAt: now, ...(from ? { from: from.record, ...(from.pr ? { pr: from.pr } : {}) } : {}), ...(until ? { until } : {}), ...(ship ? { ship: true } : {}), ...(browser ? { browser: true } : {}), ...(hold ? { hold: true } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), harness, ...(account !== DEFAULT_ACCOUNT ? { account } : {}),
     };
     store.writeTask(t);
     return t;
@@ -449,7 +458,7 @@ function workerLine(t, w, now) {
   // A finished task's window stays a while after its worker's last turn, so the owner can still ask it something.
   const gone = isOpen(t) || w.busy ? null : closing(t, w, now);
   const unread = store.unreadInbox(t.home, t.id);
-  const on = w.harness && w.harness !== "claude" ? ` on ${HARNESSES[w.harness]?.title ?? w.harness}` : "";
+  const on = w.harness && w.harness !== "claude" ? ` on ${HARNESSES[w.harness]?.title ?? w.harness}` : accountOf(t) !== DEFAULT_ACCOUNT ? ` on ${accountTitle(accountOf(t))}` : "";
   return `worker ${short(w.session)}${on} ${doing}${ctx}${bg}${gone ? `, its window ${gone}` : ""}${unread.length ? `, ${unread.length} message${unread.length === 1 ? "" : "s"} unread, the oldest from ${ago(unread[0].at, now)}` : ""}`;
 }
 
@@ -841,6 +850,8 @@ function move(args, ctx) {
   const t0 = resolve(args.shift(), ctx);
   const [on] = ctx.flag(args, "--harness");
   if (on !== undefined) return moveHarness(t0, on, ctx);
+  const [acct] = ctx.flag(args, "--account");
+  if (acct !== undefined) return moveAccount(t0, acct, ctx);
   const [to] = ctx.flag(args, "--to");
   if (!to || !store.HOME_NAME.test(to)) ctx.fail("usage: rollcall task move <id> --to <home>");
   if (to === t0.home) ctx.fail(`${t0.id} is already supervisor ${to}'s`);
@@ -890,6 +901,31 @@ function moveHarness(t0, name, ctx) {
     x.notes.push({ at: Date.now(), by: "rollcall", text: `moved to ${title}: its workers run there from now on` });
   });
   if (!t.sessions.length || !isOpen(t)) { ctx.say(`${t.id} runs on ${title} from now on${t.sessions.length ? "" : ": its first worker starts there"}.`); return 0; }
+  const r = spawnSync(process.execPath, [START_FILE, t.id, "--home", t.home, "--fresh", `moved to ${title}`], { encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+  if (r.status !== 0 && r.status !== 4) ctx.fail(`${t.id} runs on ${title} now, but its fresh worker did not start: ${(r.stderr || r.stdout).trim()}`);
+  ctx.say(`${t.id} moved to ${title}: ${(r.stdout || "").trim().split("\n")[0]}`);
+  return 0;
+}
+
+/**
+ * `task move <id> --account <main|spare>`: its Claude workers run on the other Claude account from now on, a fresh one
+ * now if it has a worker (a session lives in one account's config folder, so it cannot be resumed in another).
+ */
+function moveAccount(t0, name, ctx) {
+  const to = accountName(name);
+  if (!to) ctx.fail("--account is main or spare");
+  const title = to === DEFAULT_ACCOUNT ? "Claude main" : accountTitle(to);
+  if (accountOf(t0) === to) ctx.fail(`${t0.id} already runs on ${title}`);
+  const ready = accountGate(to, claudeBin());
+  if (!ready.ok) ctx.fail(`${t0.id} cannot move to ${title}: ${ready.err}`);
+  if (holderOf(t0.home)) mayWrite(t0, ctx.whoAmI(), ctx);
+  const t = update(t0, ctx, (x) => {
+    if (to === DEFAULT_ACCOUNT) delete x.account; else x.account = to;
+    // Only the Claude plan being left: a Codex task's wait (or another plan's) is not this move's to clear.
+    if (isUsage(x.wait?.on) && x.wait.on === (accountOf(t0) === DEFAULT_ACCOUNT ? "usage" : `usage-claude-${accountOf(t0)}`)) x.wait = null;
+    x.notes.push({ at: Date.now(), by: "rollcall", text: `moved to ${title}: its Claude workers run there from now on` });
+  });
+  if (!t.sessions.length || !isOpen(t) || harnessOf(t) !== "claude") { ctx.say(`${t.id} runs on ${title} from now on${t.sessions.length ? "" : ": its first worker starts there"}.`); return 0; }
   const r = spawnSync(process.execPath, [START_FILE, t.id, "--home", t.home, "--fresh", `moved to ${title}`], { encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
   if (r.status !== 0 && r.status !== 4) ctx.fail(`${t.id} runs on ${title} now, but its fresh worker did not start: ${(r.stderr || r.stdout).trim()}`);
   ctx.say(`${t.id} moved to ${title}: ${(r.stdout || "").trim().split("\n")[0]}`);

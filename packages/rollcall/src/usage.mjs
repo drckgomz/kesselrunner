@@ -3,9 +3,10 @@
 // Codex's from its app server (`account/rateLimits/updated` in a worker, else one short read). Both land in one file
 // in rollcall's store (one file per plan), read by `task list`, the supervisor's status line and the watcher, which offers
 // the owner to move waiting tasks to the other harness when one plan nears its limit. It never moves one by itself.
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as store from "./store.mjs";
+import { DEFAULT as DEFAULT_ACCOUNT, accountOfEnv, accountTitle } from "./accounts.mjs";
 
 // One file per plan's reading and one for when Codex was last asked, so two writers of different things never drop
 // each other's; each write swaps a whole file in, so no reader sees half of one.
@@ -26,21 +27,29 @@ const CODEX_READ_EVERY_MS = 10 * 60_000;
 
 const read = () => ({ claude: readPlan("claude"), codex: readPlan("codex") });
 
+/** A Claude account's plan file: "claude" for the default account, "claude-spare" for the spare. */
+const claudePlan = (account) => (account === DEFAULT_ACCOUNT ? "claude" : `claude-${account}`);
+/** The other Claude accounts with a reading: ["spare", ...]. */
+function otherAccounts() {
+  try { return readdirSync(store.home()).map((f) => /^usage-claude-([a-z0-9]{1,16})\.json$/.exec(f)?.[1]).filter(Boolean).sort(); } catch { return []; }
+}
+
 const window = (pct, resetsAtSec, mins = null) => (Number.isFinite(pct) ? { pct: Math.round(pct), resetsAt: Number.isFinite(resetsAtSec) ? resetsAtSec * 1000 : null, ...(mins ? { windowMins: mins } : {}) } : null);
 const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /** Claude Code's status line `rate_limits`, recorded when it says something new (or every few minutes). */
-export function recordClaude(limits, now = Date.now()) {
+export function recordClaude(limits, now = Date.now(), account = accountOfEnv()) {
+  const plan = claudePlan(account);
   if (!limits || typeof limits !== "object") return;
   const next = { fiveHour: window(limits.five_hour?.used_percentage, limits.five_hour?.resets_at), weekly: window(limits.seven_day?.used_percentage, limits.seven_day?.resets_at) };
   if (!next.fiveHour && !next.weekly) return;
-  const was = readPlan("claude");
+  const was = readPlan(plan);
   // Every session reports the account's limits, an idle one's from its last answer: within one window use only rises,
   // so a lower reading for the same window is an old one, and the higher stands.
   const merge = (n, o) => (n && o && n.resetsAt && o.resetsAt && Math.abs(n.resetsAt - o.resetsAt) < 120_000 && o.pct > n.pct ? { ...n, pct: o.pct } : n ?? o ?? null);
   if (was) { next.fiveHour = merge(next.fiveHour, was.fiveHour); next.weekly = merge(next.weekly, was.weekly); }
   if (was && same({ fiveHour: was.fiveHour, weekly: was.weekly }, next) && now - was.at < 5 * 60_000) return;
-  writePlan("claude", { ...next, at: now });
+  writePlan(plan, { ...next, at: now });
 }
 
 /** Codex's rate limits (the protocol's RateLimitSnapshot), recorded as they come. */
@@ -81,16 +90,21 @@ export function refreshCodex(now = Date.now(), { force = false } = {}) {
 const live = (w, now) => (w && (!w.resetsAt || w.resetsAt > now) ? w : w ? { ...w, pct: 0, reset: true } : null);
 
 /**
- * Each plan's room now: { claude: { fiveHour, weekly, at } | null, codex: { primary, secondary, plan, at } | null },
- * windows { pct, resetsAt (ms) }. A stale reading is dropped.
+ * Each plan's room now: { claude: { fiveHour, weekly, at } | null, codex: { primary, secondary, plan, at } | null,
+ * claudeAccounts: { spare: { fiveHour, weekly, at }, ... } }, windows { pct, resetsAt (ms) }. A stale reading is dropped.
+ * `claude` is the default account's; another Claude account's (a worker pool on a second plan) is in claudeAccounts.
  */
 export function usageOf(now = Date.now()) {
   const u = read();
   const fresh = (x) => (x && now - x.at < STALE_MS ? x : null);
   const c = fresh(u.claude);
   const x = fresh(u.codex);
+  const claudeOf = (c) => (c ? { ...c, fiveHour: live(c.fiveHour, now), weekly: live(c.weekly, now) } : null);
+  const claudeAccounts = {};
+  for (const a of otherAccounts()) { const r = claudeOf(readPlan(claudePlan(a))); if (r) claudeAccounts[a] = r; }
   return {
-    claude: c ? { ...c, fiveHour: live(c.fiveHour, now), weekly: live(c.weekly, now) } : null,
+    claude: claudeOf(c),
+    claudeAccounts,
     codex: x ? { ...x, primary: live(x.primary, now), secondary: live(x.secondary, now) } : null,
   };
 }
@@ -127,12 +141,16 @@ export function when(at, now = Date.now()) {
 /** The plans near their limit now: fullest() entries at or past nearPct(). */
 export const near = (now = Date.now()) => fullest(now).filter((w) => w.pct >= nearPct());
 
-/** One short line for the status line and `task list`: "Claude 5h 62% · wk 40% | Codex mo 100% until Nov 16", or "". */
+/**
+ * One short line for the status line and `task list`: "Claude 5h 62% · wk 40% | Claude spare 5h 3% · wk 1% | Codex mo 100%
+ * until Nov 16", or "". "Claude" is the main account; the spare shows its last known reading, however old (no spare worker may have run for days).
+ */
 export function usageLine(now = Date.now()) {
   const u = usageOf(now);
   const pct = (w, short) => (w ? `${short} ${w.pct}%${w.pct >= nearPct() && w.resetsAt ? ` until ${when(w.resetsAt, now)}` : ""}` : null);
   const parts = [];
   if (u.claude) parts.push(`Claude ${[pct(u.claude.fiveHour, "5h"), pct(u.claude.weekly, "wk")].filter(Boolean).join(" · ")}`);
+  for (const [a, c] of Object.entries(u.claudeAccounts ?? {})) parts.push(`${accountTitle(a)} ${[pct(c.fiveHour, "5h"), pct(c.weekly, "wk")].filter(Boolean).join(" · ")}`);
   if (u.codex) {
     const s = (w) => (w ? windowName(w).replace(/^(\d+)-hour$/, "$1h").replace("weekly", "wk").replace("monthly", "mo") : null);
     parts.push(`Codex ${[pct(u.codex.primary, s(u.codex.primary)), pct(u.codex.secondary, s(u.codex.secondary))].filter(Boolean).join(" · ")}${u.codex.plan === "free" ? " (free plan)" : ""}`);

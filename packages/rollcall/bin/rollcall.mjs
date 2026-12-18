@@ -36,7 +36,10 @@ if (HOOKS.has(argv[0])) {
   } catch (e) { debug(e); process.exitCode = 0; }
 } else if (argv[0] === "worker-launch") {
   // A parked worker's tab, on Enter: its launch files written again. It fails quietly; the old files stand.
-  try { (await import("../src/supervisor.mjs")).relaunchFiles(argv[1], argv[2]); } catch (e) { if (process.env.ROLLCALL_DEBUG) process.stderr.write(`rollcall: ${e?.stack ?? e}\n`); }
+  try {
+    const r = (await import("../src/supervisor.mjs")).relaunchFiles(argv[1], argv[2]);
+    if (r?.refused) { process.stdout.write(`\n  ${r.refused}\n`); process.exitCode = 3; }
+  } catch (e) { if (process.env.ROLLCALL_DEBUG) process.stderr.write(`rollcall: ${e?.stack ?? e}\n`); }
 } else {
   const { main } = await import("../src/cli.mjs");
   process.exitCode = await main(argv);
