@@ -131,7 +131,7 @@ export const past = (at, ms) => { const d = Date.now() - at; return d >= ms || d
 
 /**
  * A mkdir lock (atomic): `fn`'s result as { out }, or null when it stays busy. A lock older than 5 s is a crashed
- * holder's. A file in it names its holder, who alone releases it: one taken over meanwhile (a slow holder, a clock
+ * holder's, as is one whose holder's process is gone. A file in it names its holder, who alone releases it: one taken over meanwhile (a slow holder, a clock
  * that jumped) is the next holder's.
  */
 function withDirLock(p, fn) {
@@ -146,7 +146,10 @@ function withDirLock(p, fn) {
       if (e.code !== "EEXIST") return null;
       try {
         const held = readdirSync(p);
-        if (past(statSync(p).mtimeMs, 5000)) { for (const n of held) unlinkSync(join(p, n)); rmdirSync(p); continue; }
+        // A holder that is running keeps its lock whatever the clock did (a step back is not its age); a gone one frees it.
+        const pid = parseInt(held[0]);
+        const at = statSync(p).mtimeMs;
+        if (Number.isInteger(pid) ? !pidAlive(pid) || Date.now() - at >= 5000 : past(at, 5000)) { for (const n of held) unlinkSync(join(p, n)); rmdirSync(p); continue; }
       } catch { continue; }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
       continue;
