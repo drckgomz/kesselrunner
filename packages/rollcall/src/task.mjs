@@ -145,7 +145,7 @@ export const splitScopes = (s) => (s ?? "").split(/,(?![^{]*\})/).map((x) => x.t
 // shortcut: read-then-write with no lock across supervisors, so two tasks made in the same instant could both pass; add a lock if that happens.
 /** Why `scope` may not be taken in repo `repoKey`: it overlaps another open task's folders (`self` is exempt), else null. */
 export function folderClash(scope, repoKey, self = null) {
-  const t = store.listTasks().find((x) => isOpen(x) && x.folders?.length && x.repo?.key === repoKey && !(self && x.home === self.home && x.id === self.id) && scopesOverlap(scope, x.folders));
+  const t = repoKey && store.listTasks().find((x) => isOpen(x) && x.folders?.length && x.repo?.key === repoKey && !(self && x.home === self.home && x.id === self.id) && scopesOverlap(scope, x.folders));
   return t ? `overlaps ${t.id}'s folders (${t.folders.join(", ")}; supervisor ${t.home}, "${t.title}")` : null;
 }
 
