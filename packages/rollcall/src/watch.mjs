@@ -1100,9 +1100,12 @@ function bringBack(h, queued, why, now) {
 }
 
 /** A supervisor that stayed up since its last start is well again: its tries count anew. */
-function relaunchDone(h, s) {
+export function relaunchDone(h, s) {
   const rec = s.holder ? store.readHomeFile(h, "relaunch") : null;
-  if (rec && store.past(rec.at, UP_MS)) store.writeHomeFile(h, "relaunch", null);
+  if (!rec) return;
+  const up = Date.now() - rec.at;
+  if (up >= UP_MS) store.writeHomeFile(h, "relaunch", null);
+  else if (up < -1000) store.writeHomeFile(h, "relaunch", { ...rec, at: Date.now() }); // a clock stepped back: count its uptime anew
 }
 
 // News for the supervisor held this long by anything but a running turn reaches the owner once as a notice, whatever
