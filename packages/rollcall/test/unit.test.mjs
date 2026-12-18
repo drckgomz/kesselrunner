@@ -14,7 +14,8 @@ import { branch, locate, normalizeRemote, repoKey } from "../src/git.mjs";
 import { globToRegExp, matchScope } from "../src/glob.mjs";
 import { pidAlive, sameProcess, startOf } from "../src/proc.mjs";
 import { isAlive, isHolding } from "../src/session.mjs";
-import { HOME_NAME, appendStatus, homeDir, withHomeLock, withWorkerLock, workerDir } from "../src/store.mjs";
+import { HOME_NAME, appendStatus, homeDir, readHomeFile, withHomeLock, withWorkerLock, writeHomeFile, workerDir } from "../src/store.mjs";
+import { relaunchDone } from "../src/watch.mjs";
 import { CHARACTERS, SHIPS, idOf, nameOf, pickName, running, taskOfQuestion, unpark } from "../src/supervisor.mjs";
 import { draftIn, watching } from "../src/tmux.mjs";
 import { git, sandbox } from "./helpers.mjs";
@@ -489,4 +490,32 @@ test("a worker's start lock lasts as long as its holder, however slow or stepped
   const crash = spawnSync(process.execPath, ["--input-type=module", "-e", `const s = await import(${JSON.stringify(store)}); s.withWorkerLock("alpha", "t1", () => process.kill(process.pid, "SIGKILL"));`], { env: { ...process.env, ROLLCALL_HOME: sb.home } });
   assert.equal(crash.signal, "SIGKILL");
   assert.deepEqual(withWorkerLock("alpha", "t1", () => "started"), { out: "started" });
+});
+
+test("a clock stepped back leaves a live holder's lock its own, and a dead holder's is free at once", (t) => {
+  const was = process.env.ROLLCALL_HOME;
+  process.env.ROLLCALL_HOME = mkdtempSync(join(tmpdir(), "rc-lock-"));
+  t.after(() => { rmSync(process.env.ROLLCALL_HOME, { recursive: true, force: true }); if (was === undefined) delete process.env.ROLLCALL_HOME; else process.env.ROLLCALL_HOME = was; });
+  const lock = join(homeDir("alpha"), ".home.lock");
+  const held = (pid) => { mkdirSync(lock, { recursive: true }); writeFileSync(join(lock, `${pid}-x`), ""); const at = new Date(Date.now() + 3600_000); utimesSync(lock, at, at); };
+
+  held(process.pid);
+  assert.equal(withHomeLock("alpha", () => 1), null, "its holder is running: two never run together");
+  rmSync(lock, { recursive: true });
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  held(dead);
+  assert.deepEqual(withHomeLock("alpha", () => 1), { out: 1 }, "its holder is gone: taken over at once");
+});
+
+test("a clock stepped back does not reset a supervisor's relaunch tries before it has stayed up", (t) => {
+  const was = process.env.ROLLCALL_HOME;
+  process.env.ROLLCALL_HOME = mkdtempSync(join(tmpdir(), "rc-relaunch-"));
+  t.after(() => { rmSync(process.env.ROLLCALL_HOME, { recursive: true, force: true }); if (was === undefined) delete process.env.ROLLCALL_HOME; else process.env.ROLLCALL_HOME = was; });
+  const rec = (at) => writeHomeFile("alpha", "relaunch", { tries: 2, at });
+  rec(Date.now() + 3600_000);
+  relaunchDone("alpha", { holder: true });
+  assert.equal(readHomeFile("alpha", "relaunch")?.tries, 2, "a start stamped in the future has not yet stayed up");
+  rec(Date.now() - 11 * 60_000);
+  relaunchDone("alpha", { holder: true });
+  assert.equal(readHomeFile("alpha", "relaunch"), null, "one that did stay up starts its count anew");
 });

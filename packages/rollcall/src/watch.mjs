@@ -1100,7 +1100,7 @@ function bringBack(h, queued, why, now) {
 }
 
 /** A supervisor that stayed up since its last start is well again: its tries count anew. */
-function relaunchDone(h, s) {
+export function relaunchDone(h, s) {
   const rec = s.holder ? store.readHomeFile(h, "relaunch") : null;
   if (rec && store.past(rec.at, UP_MS)) store.writeHomeFile(h, "relaunch", null);
 }
